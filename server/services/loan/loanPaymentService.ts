@@ -496,6 +496,12 @@ export async function getLoanPayrollDeductions(
       LEFT JOIN employees e ON (e.member_id = m.id OR (m.nik IS NOT NULL AND e.nik = m.nik) OR e.name ILIKE l.name)
       WHERE ls.duedate >= ? AND ls.duedate <= ?
         AND (l.deletedat IS NULL)
+        AND NOT (
+          l.earlysettledat IS NOT NULL
+          AND ls.status = 'Paid'
+          AND ls.paidat IS NOT NULL
+          AND ls.paidat = l.earlysettledat
+        )
       GROUP BY COALESCE(e.nip, ''), COALESCE(m.name, l.name), COALESCE(m.id, l.memberid)
       ORDER BY COALESCE(m.name, l.name) ASC`
     )
@@ -604,6 +610,12 @@ export async function getLoanPayrollRecap(
     JOIN loans l ON l.id = ls.loanid
     WHERE ls.duedate >= ? AND ls.duedate <= ?
       AND l.deletedat IS NULL
+      AND NOT (
+        l.earlysettledat IS NOT NULL
+        AND ls.status = 'Paid'
+        AND ls.paidat IS NOT NULL
+        AND ls.paidat = l.earlysettledat
+      )
   `).get<{
     total_schedules: number;
     paid_count: number;
