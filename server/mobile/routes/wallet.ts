@@ -4,6 +4,7 @@ import { authMiddleware } from "../middleware/auth.js";
 import { WalletCalculator } from "../domain/rules/wallet-calculator.js";
 import { FeeSchedule } from "../domain/value-objects/fee-schedule.js";
 import { mockReviewStore } from "../services/mock-review.js";
+import { isContractExpired } from "../../services/ewa/ewaEmployeeService";
 
 const walletRouter = new Hono();
 const calculator = new WalletCalculator();
@@ -198,7 +199,8 @@ walletRouter.get("/balance", authMiddleware, async (c) => {
   const canRequest =
     employee.status === "active" &&
     employer?.status === "active" &&
-    hasBankDetails;
+    hasBankDetails &&
+    !isContractExpired(employee.contract_end_date);
 
   const minimumAmount = parseInt(process.env.MINIMUM_WITHDRAWAL_AMOUNT || "50000", 10);
   const rawSalary = Number(employee.base_salary || 0);
