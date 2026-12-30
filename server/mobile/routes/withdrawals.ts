@@ -8,6 +8,7 @@ import { WithdrawalException, FeeScheduleException } from "../domain/exceptions.
 import { formatWithdrawal } from "../support/resources.js";
 import { notifyEwaRequest } from "../../services/waNotificationService";
 import { mockReviewStore } from "../services/mock-review.js";
+import { isContractExpired, normalizeContractEndDate } from "../../services/ewa/ewaEmployeeService";
 
 const withdrawalRouter = new Hono();
 
@@ -117,6 +118,11 @@ withdrawalRouter.post("/", authMiddleware, zValidator("json", storeWithdrawalSch
   if (employee.status !== "active") {
     throw WithdrawalException.employeeInactive();
   }
+  if (isContractExpired(employee.contract_end_date)) {
+    throw WithdrawalException.contractExpired(
+      normalizeContractEndDate(employee.contract_end_date) || String(employee.contract_end_date)
+    );
+  }
   if (!employee.bank_name || !employee.bank_account_number || !employee.bank_account_holder) {
     throw WithdrawalException.missingBankDetails();
   }
@@ -139,6 +145,18 @@ withdrawalRouter.post("/", authMiddleware, zValidator("json", storeWithdrawalSch
     }
     const lockedEmp = lockedEmployees[0];
     lockedEmp.employer = employer;
+
+    if (lockedEmp.status === "frozen") {
+      throw WithdrawalException.employeeFrozen();
+    }
+    if (lockedEmp.status !== "active") {
+      throw WithdrawalException.employeeInactive();
+    }
+    if (isContractExpired(lockedEmp.contract_end_date)) {
+      throw WithdrawalException.contractExpired(
+        normalizeContractEndDate(lockedEmp.contract_end_date) || String(lockedEmp.contract_end_date)
+      );
+    }
 
     // 2. Check idempotency
     if (idempotency_key) {

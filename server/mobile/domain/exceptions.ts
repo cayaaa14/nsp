@@ -27,6 +27,15 @@ export class WithdrawalException extends DomainException {
     );
   }
 
+  static contractExpired(contractEndDate: string): WithdrawalException {
+    return new WithdrawalException(
+      `Your employment contract ended on ${contractEndDate}. Salary advance requests are no longer available.`,
+      "contract_expired",
+      403,
+      { contract_end_date: contractEndDate }
+    );
+  }
+
   static employerSuspended(): WithdrawalException {
     return new WithdrawalException(
       "Salary advances are temporarily unavailable at your company.",
