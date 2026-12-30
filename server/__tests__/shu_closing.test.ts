@@ -238,6 +238,53 @@ describe('SHU Closing', () => {
       const reopenedResult = await calculateSHU(TEST_YEAR)
       expect(reopenedResult.isClosed).toBe(false)
     })
+
+    it('should delete shu_closes and shu_member_allocations when reopening via closeShuPeriod and reopenShuPeriod', async () => {
+      const { calculateSHU, closeShuPeriod, reopenShuPeriod } = await import('../services/shuService')
+
+      // Close period via service
+      const closedSummary = await closeShuPeriod(db, TEST_YEAR, 'test-admin@koperasi.id')
+      expect(closedSummary.pendapatan).toBeGreaterThanOrEqual(0)
+
+      // Verify both shu_closes and shu_member_allocations rows exist
+      const closeRowBefore = await db
+        .query("SELECT year, pendapatan, shuNetto FROM shu_closes WHERE year = ?")
+        .get<{ year: string; pendapatan: number; shuNetto: number }>(TEST_YEAR)
+      expect(closeRowBefore).not.toBeNull()
+
+      const allocationsBefore = await db
+        .query("SELECT memberId FROM shu_member_allocations WHERE year = ?")
+        .all<{ memberId: string }>(TEST_YEAR)
+      expect(allocationsBefore.length).toBeGreaterThan(0)
+
+      const closedState = await calculateSHU(TEST_YEAR)
+      expect(closedState.isClosed).toBe(true)
+
+      // Reopen period via service
+      const beforeClose = await reopenShuPeriod(db, TEST_YEAR)
+      expect(beforeClose).not.toBeNull()
+      expect(beforeClose?.year).toBe(TEST_YEAR)
+      expect(Number(beforeClose?.pendapatan)).toBe(closedSummary.pendapatan)
+      expect(Number(beforeClose?.shuNetto)).toBe(closedSummary.shuNetto)
+
+      // Verify rows in both shu_closes and shu_member_allocations are actually deleted
+      const closeRowAfter = await db
+        .query("SELECT year FROM shu_closes WHERE year = ?")
+        .get<{ year: string }>(TEST_YEAR)
+      expect(closeRowAfter).toBeNull()
+
+      const allocationsAfter = await db
+        .query("SELECT memberId FROM shu_member_allocations WHERE year = ?")
+        .all<{ memberId: string }>(TEST_YEAR)
+      expect(allocationsAfter).toEqual([])
+
+      // Year should be unlocked (dynamic) again
+      const reopenedState = await calculateSHU(TEST_YEAR)
+      expect(reopenedState.isClosed).toBe(false)
+
+      // Reopening an already-open year should fail with 400
+      await expect(reopenShuPeriod(db, TEST_YEAR)).rejects.toThrow(`Tahun ${TEST_YEAR} belum ditutup`)
+    })
   })
 
   describe('operating cost synchronization & override', () => {
