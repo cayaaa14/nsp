@@ -787,15 +787,81 @@ describe("loanService", () => {
     expect(loan?.status).toBe("Ditolak");
     expect(loan?.rejection_reason).toBe(reason);
 
-    // If approved later, rejection_reason should be cleared
-    await updateLoanStatus(db, loanId, "Disetujui", { approvedDate: "2026-09-02" });
-    const approvedLoan = await db
+    // Once rejected, transitioning to Disetujui must be blocked by state machine (#411)
+    await expect(
+      updateLoanStatus(db, loanId, "Disetujui", { approvedDate: "2026-09-02" })
+    ).rejects.toThrow("tidak diperbolehkan");
+
+    const stillRejected = await db
       .query("SELECT status, rejection_reason FROM loans WHERE id = ?")
       .get<{ status: string; rejection_reason: string | null }>(loanId);
-
-    expect(approvedLoan?.status).toBe("Disetujui");
-    expect(approvedLoan?.rejection_reason).toBeNull();
+    expect(stillRejected?.status).toBe("Ditolak");
+    expect(stillRejected?.rejection_reason).toBe(reason);
 
     await cleanupTestLoan(loanId, memberId);
+  });
+
+  test("updateLoanStatus Disetujui twice rejects duplicate approval and records only one disbursement journal (#411)", async () => {
+    const memberId = crypto.randomUUID();
+    const loanId = crypto.randomUUID();
+    const loanName = `Duplicate Approve ${memberId}`;
+
+    await db.run(
+      `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [memberId, loanName, "Anggota", "Aktif", "01 Jan 2026", 100000, 0, 0, 100000]
+    );
+    await db.run(
+      `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [loanId, memberId, loanName, 3000000, 6, "Test Duplicate", "Menunggu Pencairan", "2026-09-01T00:00:00.000Z"]
+    );
+
+    try {
+      await updateLoanStatus(db, loanId, "Disetujui", { approvedDate: "2026-09-02" });
+
+      // Second approval must fail with 409 conflict and not create a second journal
+      await expect(
+        updateLoanStatus(db, loanId, "Disetujui", { approvedDate: "2026-09-02" })
+      ).rejects.toThrow("sudah disetujui");
+
+      const journals = await db
+        .query("SELECT id FROM journal_entries WHERE reference_type = 'loan_disbursement' AND reference_id = ?")
+        .all<{ id: string }>(loanId);
+      expect(journals.length).toBe(1);
+
+      // Invalid transitions from Disetujui (e.g. Ditolak or Lunas without payment) must be rejected
+      await expect(updateLoanStatus(db, loanId, "Ditolak")).rejects.toThrow("tidak diperbolehkan");
+      await expect(updateLoanStatus(db, loanId, "Lunas")).rejects.toThrow("tidak diperbolehkan");
+    } finally {
+      await cleanupTestLoan(loanId, memberId);
+    }
+  });
+
+  test("updateLoanStatus rejects soft-deleted loans and direct transition to Lunas (#411)", async () => {
+    const memberId = crypto.randomUUID();
+    const loanId = crypto.randomUUID();
+    const loanName = `SoftDelete Guard ${memberId}`;
+
+    await db.run(
+      `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [memberId, loanName, "Anggota", "Aktif", "01 Jan 2026", 100000, 0, 0, 100000]
+    );
+    await db.run(
+      `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [loanId, memberId, loanName, 2000000, 6, "Test Guard", "Menunggu", "2026-09-01T00:00:00.000Z"]
+    );
+
+    try {
+      await expect(updateLoanStatus(db, loanId, "Lunas")).rejects.toThrow("tidak diperbolehkan");
+
+      // Soft-delete the loan and verify updateLoanStatus returns 404
+      await db.run("UPDATE loans SET deletedAt = ? WHERE id = ?", [new Date().toISOString(), loanId]);
+      await expect(updateLoanStatus(db, loanId, "Disetujui")).rejects.toThrow("Pinjaman tidak ditemukan");
+    } finally {
+      await cleanupTestLoan(loanId, memberId);
+    }
   });
 });
