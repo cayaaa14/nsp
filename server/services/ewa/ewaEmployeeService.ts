@@ -40,10 +40,19 @@ export async function syncEmployeeMemberStatus(db: Db, employeeId: string): Prom
   }
 }
 
-export function isContractExpired(contractEndDate?: string | null): boolean {
-  if (!contractEndDate) return false;
+export function normalizeContractEndDate(contractEndDate?: string | Date | null): string | null {
+  if (!contractEndDate) return null;
+  if (contractEndDate instanceof Date) {
+    return Number.isNaN(contractEndDate.getTime()) ? null : contractEndDate.toISOString().slice(0, 10);
+  }
+  const str = String(contractEndDate).trim();
+  return str ? str.slice(0, 10) : null;
+}
+
+export function isContractExpired(contractEndDate?: string | Date | null): boolean {
+  const end = normalizeContractEndDate(contractEndDate);
+  if (!end) return false;
   const today = new Date().toISOString().slice(0, 10);
-  const end = String(contractEndDate).slice(0, 10);
   return today > end;
 }
 

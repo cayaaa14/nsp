@@ -3,7 +3,7 @@ import { signTestToken as sign } from "../__tests__/helpers/testAuth";
 import server from "../index";
 import { secretKey } from "../middleware";
 import db from "../db";
-import { getCurrentPeriodMonth, getPreviousPeriodMonth } from "../services/ewaService";
+import { getCurrentPeriodMonth, getPreviousPeriodMonth, getPayrollCycleDates } from "../services/ewaService";
 
 describe("Portal EWA Payroll Deduction Summary API (#335, #339)", () => {
   let memberToken: string;
@@ -13,6 +13,8 @@ describe("Portal EWA Payroll Deduction Summary API (#335, #339)", () => {
   const createdReqIds: Array<number | string> = [];
   const currentPeriod = getCurrentPeriodMonth();
   const previousPeriod = getPreviousPeriodMonth(currentPeriod);
+  const currentCycle = getPayrollCycleDates(currentPeriod);
+  const previousCycle = getPayrollCycleDates(previousPeriod);
   let prevUnsettledReqId: number | string;
 
   beforeAll(async () => {
@@ -57,12 +59,12 @@ describe("Portal EWA Payroll Deduction Summary API (#335, #339)", () => {
           fee, fee_percentage, destination_bank_name, destination_account_number, destination_account_holder,
           transferred_at, total_payroll_deduction
         ) VALUES (
-          1, ?, 1000000, 'transferred', ?, '2026-11-26', '2026-12-25',
+          1, ?, 1000000, 'transferred', ?, ?, ?,
           25000, 2.5, 'Bank BCA', '9988776655', 'Karyawan',
           NOW(), 1025000
         ) RETURNING id`
       )
-      .get<{ id: number | string }>(employeeId, currentPeriod);
+      .get<{ id: number | string }>(employeeId, currentPeriod, currentCycle.startDate, currentCycle.endDate);
     createdReqIds.push(r1!.id);
 
     // b. Disbursed 2: Amount 500.000, Fee 12.500, Deduction 512.500 (Current Period)
@@ -73,12 +75,12 @@ describe("Portal EWA Payroll Deduction Summary API (#335, #339)", () => {
           fee, fee_percentage, destination_bank_name, destination_account_number, destination_account_holder,
           transferred_at, total_payroll_deduction
         ) VALUES (
-          1, ?, 500000, 'DISBURSED', ?, '2026-11-26', '2026-12-25',
+          1, ?, 500000, 'DISBURSED', ?, ?, ?,
           12500, 2.5, 'Bank BCA', '9988776655', 'Karyawan',
           NOW(), 512500
         ) RETURNING id`
       )
-      .get<{ id: number | string }>(employeeId, currentPeriod);
+      .get<{ id: number | string }>(employeeId, currentPeriod, currentCycle.startDate, currentCycle.endDate);
     createdReqIds.push(r2!.id);
 
     // c. Pending 1: Amount 300.000, Fee 7.500, Deduction 307.500 (Current Period - Still PENDING)
@@ -89,12 +91,12 @@ describe("Portal EWA Payroll Deduction Summary API (#335, #339)", () => {
           fee, fee_percentage, destination_bank_name, destination_account_number, destination_account_holder,
           total_payroll_deduction
         ) VALUES (
-          1, ?, 300000, 'PENDING', ?, '2026-11-26', '2026-12-25',
+          1, ?, 300000, 'PENDING', ?, ?, ?,
           7500, 2.5, 'Bank BCA', '9988776655', 'Karyawan',
           307500
         ) RETURNING id`
       )
-      .get<{ id: number | string }>(employeeId, currentPeriod);
+      .get<{ id: number | string }>(employeeId, currentPeriod, currentCycle.startDate, currentCycle.endDate);
     createdReqIds.push(r3!.id);
 
     // d. Rejected: Amount 400.000, Fee 10.000, Deduction 410.000 (Must be EXCLUDED)
@@ -105,12 +107,12 @@ describe("Portal EWA Payroll Deduction Summary API (#335, #339)", () => {
           fee, fee_percentage, destination_bank_name, destination_account_number, destination_account_holder,
           rejected_at, rejection_reason, total_payroll_deduction
         ) VALUES (
-          1, ?, 400000, 'rejected', ?, '2026-11-26', '2026-12-25',
+          1, ?, 400000, 'rejected', ?, ?, ?,
           10000, 2.5, 'Bank BCA', '9988776655', 'Karyawan',
           NOW(), 'Saldo tidak cukup', 410000
         ) RETURNING id`
       )
-      .get<{ id: number | string }>(employeeId, currentPeriod);
+      .get<{ id: number | string }>(employeeId, currentPeriod, currentCycle.startDate, currentCycle.endDate);
     createdReqIds.push(r4!.id);
 
     // e. Previous Period Unsettled: Amount 750.000, Fee 18.750, Deduction 768.750 (Status DISBURSED) (#339)
@@ -121,12 +123,12 @@ describe("Portal EWA Payroll Deduction Summary API (#335, #339)", () => {
           fee, fee_percentage, destination_bank_name, destination_account_number, destination_account_holder,
           transferred_at, total_payroll_deduction
         ) VALUES (
-          1, ?, 750000, 'transferred', ?, '2026-10-26', '2026-11-25',
+          1, ?, 750000, 'transferred', ?, ?, ?,
           18750, 2.5, 'Bank BCA', '9988776655', 'Karyawan',
           NOW(), 768750
         ) RETURNING id`
       )
-      .get<{ id: number | string }>(employeeId, previousPeriod);
+      .get<{ id: number | string }>(employeeId, previousPeriod, previousCycle.startDate, previousCycle.endDate);
     prevUnsettledReqId = rPrev!.id;
     createdReqIds.push(prevUnsettledReqId);
 
