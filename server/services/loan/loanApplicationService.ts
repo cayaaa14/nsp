@@ -11,6 +11,12 @@ import {
 } from "./loanHelpers";
 import { generateInstallmentSchedule } from "./loanScheduleService";
 import { rebuildLoanPaymentAllocations } from "./loanPaymentService";
+import {
+  ALLOWED_LOAN_STATUS_TRANSITIONS,
+  isAllowedLoanStatusTransition,
+} from "./loanStatusStateMachine";
+
+export { ALLOWED_LOAN_STATUS_TRANSITIONS, isAllowedLoanStatusTransition };
 
 export type CreateLoanInput = {
   id?: string;
@@ -88,85 +94,79 @@ export async function updateLoanStatus(
   status: string,
   options?: UpdateLoanStatusOptions
 ): Promise<{ before: Pick<LoanRow, "status" | "memberId"> | null }> {
-  const before = await database
-    .query("SELECT status, memberId FROM loans WHERE id = ?")
-    .get<Pick<LoanRow, "status" | "memberId">>(loanId);
+  let before: Pick<LoanRow, "status" | "memberId"> | null = null;
+  const approvalNotes = options?.approvalNotes?.trim() || null;
+  const rejectionReason = options?.rejectionReason?.trim() || null;
 
-  if (status === "Menunggu Pencairan") {
-    if (!before) {
+  await database.transaction(async () => {
+    const loan = await database
+      .query(`
+        SELECT id, memberId, name, amount, tenor, status, scheduleGenerated, createdAt
+        FROM loans
+        WHERE id = ? AND deletedAt IS NULL
+        FOR UPDATE
+      `)
+      .get<{
+        id: string;
+        memberId: string;
+        name: string;
+        amount: number;
+        tenor: string;
+        status: string;
+        scheduleGenerated: boolean;
+        createdAt: string | null;
+      }>(loanId);
+
+    if (!loan) {
       throw new ServiceError("Pinjaman tidak ditemukan", 404);
     }
-    if (before.status !== "Menunggu") {
+
+    before = { status: loan.status, memberId: loan.memberId };
+
+    if (!isAllowedLoanStatusTransition(loan.status, status)) {
+      if (status === "Menunggu Pencairan") {
+        throw new ServiceError(
+          `Persetujuan awal hanya dapat dilakukan pada pengajuan berstatus 'Menunggu' (status saat ini: '${loan.status}')`,
+          400
+        );
+      }
+      if (status === "Disetujui" && loan.status === "Disetujui") {
+        throw new ServiceError("Pinjaman ini sudah disetujui dan dicairkan sebelumnya", 409);
+      }
       throw new ServiceError(
-        `Persetujuan awal hanya dapat dilakukan pada pengajuan berstatus 'Menunggu' (status saat ini: '${before.status}')`,
+        `Transisi status pinjaman dari '${loan.status}' ke '${status}' tidak diperbolehkan`,
         400
       );
     }
-    const notes = options?.approvalNotes?.trim() || null;
-    const preApprovedAt = new Date().toISOString();
-    const preApprovedBy = options?.preApprovedBy || null;
-    await database.run(
-      `UPDATE loans
-       SET status = 'Menunggu Pencairan',
-           pre_approved_at = ?,
-           pre_approved_by = ?,
-           approval_notes = ?,
-           rejection_reason = NULL
-       WHERE id = ?`,
-      [preApprovedAt, preApprovedBy, notes, loanId]
-    );
 
-    try {
-      const loanInfo = (await database
-        .query(`
-          SELECT l.id, l.amount, COALESCE(m.name, l.name) as borrower_name, m.phone
-          FROM loans l
-          LEFT JOIN members m ON l.memberId = m.id
-          WHERE l.id = ?
-        `)
-        .get(loanId)) as { id: string; amount: number; borrower_name: string; phone?: string | null } | null;
-
-      if (loanInfo) {
-        await notifyLoanPreApproval({
-          memberName: loanInfo.borrower_name,
-          memberPhone: loanInfo.phone || undefined,
-          amount: Number(loanInfo.amount),
-          approvalNotes: notes,
-          db: database,
-        });
-      }
-    } catch (notifErr) {
-      console.warn("Gagal mengirim notifikasi persetujuan awal pinjaman:", notifErr);
+    if (status === "Menunggu Pencairan") {
+      const preApprovedAt = new Date().toISOString();
+      const preApprovedBy = options?.preApprovedBy || null;
+      await database.run(
+        `UPDATE loans
+         SET status = 'Menunggu Pencairan',
+             pre_approved_at = ?,
+             pre_approved_by = ?,
+             approval_notes = ?,
+             rejection_reason = NULL
+         WHERE id = ? AND deletedAt IS NULL`,
+        [preApprovedAt, preApprovedBy, approvalNotes, loanId]
+      );
+      return;
     }
 
-    return { before };
-  }
-
-  if (status === "Disetujui") {
-    await database.transaction(async () => {
-      const loan = (await database
-        .query(`
-          SELECT l.id, l.amount, l.tenor, l.scheduleGenerated, l.createdAt,
-                 COALESCE(m.name, l.name) as borrower_name
-          FROM loans l
-          LEFT JOIN members m ON l.memberId = m.id
-          WHERE l.id = ?
-        `)
-        .get(loanId)) as {
-        id: string;
-        amount: number;
-        tenor: string;
-        scheduleGenerated: boolean;
-        createdAt: string | null;
-        borrower_name: string;
-      } | null;
+    if (status === "Disetujui") {
+      const memberRow = loan.memberId
+        ? await database.query("SELECT name FROM members WHERE id = ?").get<{ name: string }>(loan.memberId)
+        : null;
+      const borrowerName = memberRow?.name || loan.name;
 
       // Prefer explicit approvedDate (from approve UI), else loan application date, else now.
       // Also align createdAt so cashflow/LoansTx (pencairan) show the historical date.
       let approvedAt: string;
       if (options?.approvedDate) {
         approvedAt = resolveCalendarDateIso(options.approvedDate);
-      } else if (loan?.createdAt) {
+      } else if (loan.createdAt) {
         const parsed = new Date(loan.createdAt);
         approvedAt = Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
       } else {
@@ -174,7 +174,7 @@ export async function updateLoanStatus(
       }
 
       const stmt = database.prepare(
-        `UPDATE loans SET status = ?, approvedAt = ?, createdAt = ?, rejection_reason = NULL WHERE id = ?`
+        `UPDATE loans SET status = ?, approvedAt = ?, createdAt = ?, rejection_reason = NULL WHERE id = ? AND deletedAt IS NULL`
       );
       await stmt.run(status, approvedAt, approvedAt, loanId);
 
@@ -184,7 +184,7 @@ export async function updateLoanStatus(
           ? Number(options.interestRate)
           : globalRate;
 
-      if (loan && !loan.scheduleGenerated) {
+      if (!loan.scheduleGenerated) {
         const loanForSchedule = { ...loan, createdAt: approvedAt, amount: Number(loan.amount) };
         const { interestAmount, totalAmount } = calculateLoanInterest(
           loanForSchedule.amount,
@@ -201,42 +201,76 @@ export async function updateLoanStatus(
         );
       }
 
-      if (loan) {
-        let kasCode = '11102'; // default Bank Mandiri
-        if (options?.paymentSourceAccountId) {
-          const acc = (await database
-            .query("SELECT code FROM accounts WHERE id = ?")
-            .get(options.paymentSourceAccountId)) as { code?: string } | null;
-          if (acc?.code) {
-            kasCode = acc.code;
-          }
-        }
+      const existingJournal = await database
+        .query("SELECT id FROM journal_entries WHERE reference_type = 'loan_disbursement' AND reference_id = ?")
+        .get<{ id: string }>(loanId);
+      if (existingJournal) {
+        throw new ServiceError("Jurnal pencairan untuk pinjaman ini sudah tercatat", 409);
+      }
 
-        // Fail-fast auto journal for loan disbursement (must rollback if fails)
-        await recordAutoJournal({
-          transaction_date: approvedAt,
-          description: `Pencairan Pinjaman Anggota — ${loan.borrower_name}`,
-          reference_type: 'loan_disbursement',
-          reference_id: loanId,
-          lines: [
-            { account_code: '11201', debit: loan.amount }, // Piutang
-            { account_code: kasCode, credit: loan.amount } // Kas/Bank Keluar
-          ]
+      let kasCode = '11102'; // default Bank Mandiri
+      if (options?.paymentSourceAccountId) {
+        const acc = (await database
+          .query("SELECT code FROM accounts WHERE id = ?")
+          .get(options.paymentSourceAccountId)) as { code?: string } | null;
+        if (acc?.code) {
+          kasCode = acc.code;
+        }
+      }
+
+      // Fail-fast auto journal for loan disbursement (must rollback if fails)
+      await recordAutoJournal({
+        transaction_date: approvedAt,
+        description: `Pencairan Pinjaman Anggota — ${borrowerName}`,
+        reference_type: 'loan_disbursement',
+        reference_id: loanId,
+        lines: [
+          { account_code: '11201', debit: loan.amount }, // Piutang
+          { account_code: kasCode, credit: loan.amount } // Kas/Bank Keluar
+        ]
+      });
+      return;
+    }
+
+    if (status === "Ditolak") {
+      const stmt = database.prepare(
+        `UPDATE loans SET status = ?, rejection_reason = ? WHERE id = ? AND deletedAt IS NULL`
+      );
+      await stmt.run(status, rejectionReason, loanId);
+    }
+  })();
+
+  if (status === "Menunggu Pencairan") {
+    try {
+      const loanInfo = (await database
+        .query(`
+          SELECT l.id, l.amount, COALESCE(m.name, l.name) as borrower_name, m.phone
+          FROM loans l
+          LEFT JOIN members m ON l.memberId = m.id
+          WHERE l.id = ?
+        `)
+        .get(loanId)) as { id: string; amount: number; borrower_name: string; phone?: string | null } | null;
+
+      if (loanInfo) {
+        await notifyLoanPreApproval({
+          memberName: loanInfo.borrower_name,
+          memberPhone: loanInfo.phone || undefined,
+          amount: Number(loanInfo.amount),
+          approvalNotes,
+          db: database,
         });
       }
-    })();
+    } catch (notifErr) {
+      console.warn("Gagal mengirim notifikasi persetujuan awal pinjaman:", notifErr);
+    }
   } else if (status === "Ditolak") {
-    const reason = options?.rejectionReason?.trim() || null;
-    const stmt = database.prepare(`UPDATE loans SET status = ?, rejection_reason = ? WHERE id = ?`);
-    await stmt.run(status, reason, loanId);
-
     // Sync to mobile loan_applications if linked
     try {
       await database.run(
         `UPDATE loan_applications
          SET status = 'rejected', rejection_reason = ?, decided_at = NOW(), updated_at = NOW()
          WHERE (external_id = ? OR reference = ?) AND status = 'pending_approval'`,
-        [reason, loanId, loanId]
+        [rejectionReason, loanId, loanId]
       );
     } catch {
       // Mobile table might not be present or no match
@@ -258,21 +292,17 @@ export async function updateLoanStatus(
           memberName: loanInfo.borrower_name,
           memberPhone: loanInfo.phone || undefined,
           amount: Number(loanInfo.amount),
-          reason: reason || 'Kriteria belum memenuhi persyaratan koperasi.',
+          reason: rejectionReason || 'Kriteria belum memenuhi persyaratan koperasi.',
           db: database,
         });
       }
     } catch (notifErr) {
       console.warn("Gagal mengirim notifikasi penolakan pinjaman:", notifErr);
     }
-  } else {
-    const stmt = database.prepare(`UPDATE loans SET status = ? WHERE id = ?`);
-    await stmt.run(status, loanId);
   }
 
   return { before };
 }
-
 
 export async function updateLoanDisbursementDate(
   database: Db,
