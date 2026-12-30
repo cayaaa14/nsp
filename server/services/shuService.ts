@@ -503,7 +503,7 @@ export async function reopenShuPeriod(
   await database.transaction(async () => {
     await database.run("DELETE FROM shu_member_allocations WHERE year = ?", [year]);
     await database.run("DELETE FROM shu_closes WHERE year = ?", [year]);
-  });
+  })();
 
   return beforeClose;
 }
