@@ -671,9 +671,9 @@ describe("loanService", () => {
     const loan = await db.query("SELECT * FROM loans WHERE id = ?").get(loanId);
     const totalAmount = await resolveLoanTotalAmount(db, loan as never);
 
-    // Try to pay (totalAmount - 100) twice concurrently.
-    // The first should succeed, the second should fail because remaining balance is 100.
-    const paymentAmount = totalAmount - 100;
+    // Try to pay (totalAmount - 500) twice concurrently (leaving > 100 tolerance so loan stays Disetujui).
+    // The first should succeed, the second should fail due to overpayment.
+    const paymentAmount = totalAmount - 500;
 
     const promises = [
       recordLoanPayment(db, loanId, { amount: paymentAmount, method: "Transfer" }),
@@ -1086,8 +1086,19 @@ describe("loanService", () => {
       expect(macetPayment.id).toBeTruthy();
     } finally {
       for (const id of createdLoanIds) {
-        await cleanupTestLoan(id, memberId);
+        await db.run(
+          "DELETE FROM journal_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE reference_id = ? OR reference_id IN (SELECT id FROM loan_payments WHERE loanId = ?) OR description LIKE ?)",
+          [id, id, `%${memberId}%`]
+        );
+        await db.run(
+          "DELETE FROM journal_entries WHERE reference_id = ? OR reference_id IN (SELECT id FROM loan_payments WHERE loanId = ?) OR description LIKE ?",
+          [id, id, `%${memberId}%`]
+        );
+        await db.run("DELETE FROM loan_payments WHERE loanId = ?", [id]);
+        await db.run("DELETE FROM loan_schedules WHERE loanId = ?", [id]);
+        await db.run("DELETE FROM loans WHERE id = ?", [id]);
       }
+      await db.run("DELETE FROM members WHERE id = ?", [memberId]);
     }
   });
 });

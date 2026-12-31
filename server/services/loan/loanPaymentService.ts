@@ -55,7 +55,7 @@ export async function reverseLoanPaymentJournals(
            SELECT 1
            FROM journal_entries r
            WHERE r.reference_type = 'reversal_of'
-             AND r.reference_id = je.id
+             AND r.reference_id = je.id::text
          )`
     )
     .all<{ id: string }>(paymentId);
