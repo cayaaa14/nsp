@@ -2,9 +2,22 @@ import type { Db } from "../../db";
 import type { LoanRow, LoanScheduleRow, LoanPaymentRow } from "../../db/entities";
 import { resolveCalendarDateIso } from "../../lib/dates";
 import { ServiceError } from "../errors";
-import { recordAutoJournal } from "../accountingService";
+import { recordAutoJournal, reverseJournalEntry } from "../accountingService";
 import { calculateScheduleRemainingSplit, getPaymentTolerance } from "../../lib/calculations";
 import { resolveLoanTotalAmount } from "./loanHelpers";
+import {
+  assertLoanCanAcceptPayment,
+  calculatePaymentPrincipalInterestSplit,
+  PAYABLE_LOAN_STATUSES,
+  type SchedulePaidSnapshot,
+} from "./loanPaymentGuards";
+
+export {
+  assertLoanCanAcceptPayment,
+  calculatePaymentPrincipalInterestSplit,
+  PAYABLE_LOAN_STATUSES,
+  type SchedulePaidSnapshot,
+};
 
 export type RecordPaymentInput = {
   amount: number;
@@ -28,11 +41,42 @@ type PaymentRow = {
   method: string;
 };
 
+export async function reverseLoanPaymentJournals(
+  database: Db,
+  paymentId: string
+): Promise<string[]> {
+  const activeEntries = await database
+    .query(
+      `SELECT je.id
+       FROM journal_entries je
+       WHERE je.reference_type = 'loan_payment'
+         AND je.reference_id = ?
+         AND NOT EXISTS (
+           SELECT 1
+           FROM journal_entries r
+           WHERE r.reference_type = 'reversal_of'
+             AND r.reference_id = je.id
+         )`
+    )
+    .all<{ id: string }>(paymentId);
+
+  const reversalIds: string[] = [];
+  for (const entry of activeEntries) {
+    const reversalId = await reverseJournalEntry(database, entry.id, null);
+    reversalIds.push(reversalId);
+  }
+  return reversalIds;
+}
+
 /**
  * Reset schedule allocations and re-apply all payments in chronological order.
  * Keeps loan_payments rows as source of truth after edit/delete.
  */
-export async function rebuildLoanPaymentAllocations(database: Db, loanId: string): Promise<void> {
+export async function rebuildLoanPaymentAllocations(
+  database: Db,
+  loanId: string,
+  excludePaymentId?: string
+): Promise<void> {
   const loan = await database.query("SELECT * FROM loans WHERE id = ?").get<LoanRow>(loanId);
   if (!loan) {
     throw new ServiceError("Loan not found", 404);
@@ -58,13 +102,17 @@ export async function rebuildLoanPaymentAllocations(database: Db, loanId: string
     await database.run(`UPDATE loans SET paidInstallments = 0 WHERE id = ?`, [loanId]);
   }
 
-  const payments = await database
+  const allPayments = await database
     .query(
       `SELECT id, loanId, amount, paymentDate, method FROM loan_payments
        WHERE loanId = ?
        ORDER BY paymentDate ASC, id ASC`
     )
     .all<PaymentRow>(loanId);
+
+  const payments = excludePaymentId
+    ? allPayments.filter((p) => p.id !== excludePaymentId)
+    : allPayments;
 
   const totalAmount = await resolveLoanTotalAmount(database, loan);
   let totalPaid = 0;
@@ -196,11 +244,9 @@ export async function recordLoanPayment(
       SELECT l.*, COALESCE(m.name, l.name) as borrower_name 
       FROM loans l
       LEFT JOIN members m ON l.memberId = m.id
-      WHERE l.id = ? FOR UPDATE OF l
+      WHERE l.id = ? AND l.deletedAt IS NULL FOR UPDATE OF l
     `).get(loanId) as (LoanRow & { borrower_name: string }) | null;
-    if (!loan) {
-      throw new ServiceError("Loan not found", 404);
-    }
+    assertLoanCanAcceptPayment(loan);
 
     const totalAmount = await resolveLoanTotalAmount(database, loan);
     const paid = Number(
@@ -217,7 +263,7 @@ export async function recordLoanPayment(
 
     const schedulesBefore = await database
       .query("SELECT id, principalAmount, interestAmount, paidAmount FROM loan_schedules WHERE loanId = ? ORDER BY installmentNo ASC")
-      .all<{ id: string; principalAmount: number; interestAmount: number; paidAmount: number }>(loanId);
+      .all<SchedulePaidSnapshot>(loanId);
 
     await database
       .prepare(
@@ -230,44 +276,17 @@ export async function recordLoanPayment(
 
     const schedulesAfter = await database
       .query("SELECT id, principalAmount, interestAmount, paidAmount FROM loan_schedules WHERE loanId = ? ORDER BY installmentNo ASC")
-      .all<{ id: string; principalAmount: number; interestAmount: number; paidAmount: number }>(loanId);
-    
+      .all<SchedulePaidSnapshot>(loanId);
+
     // Otomatisasi Jurnal
     const kasCode = input.method === 'Cash' ? '11101' : '11102';
-    let principalPaid = 0;
-    let interestPaid = 0;
-
-    if (schedulesBefore.length > 0) {
-      const scheduleAfterMap = new Map(schedulesAfter.map(s => [s.id, s]));
-      for (const sBefore of schedulesBefore) {
-        const sAfter = scheduleAfterMap.get(sBefore.id);
-        if (!sAfter) continue;
-
-        const P = Number(sBefore.principalAmount || 0);
-        const I = Number(sBefore.interestAmount || 0);
-
-        const paidBefore = Number(sBefore.paidAmount || 0);
-        const paidAfter = Number(sAfter.paidAmount || 0);
-
-        const interestBefore = Math.min(I, paidBefore);
-        const principalBefore = Math.max(0, Math.min(P, paidBefore - I));
-
-        const interestAfter = Math.min(I, paidAfter);
-        const principalAfter = Math.max(0, Math.min(P, paidAfter - I));
-
-        interestPaid += (interestAfter - interestBefore);
-        principalPaid += (principalAfter - principalBefore);
-      }
-
-      const allocated = principalPaid + interestPaid;
-      if (allocated < input.amount) {
-        principalPaid += (input.amount - allocated);
-      }
-    } else {
-      const principalRatio = Number(loan.amount) / totalAmount;
-      principalPaid = Math.round(input.amount * principalRatio);
-      interestPaid = input.amount - principalPaid;
-    }
+    const { principalPaid, interestPaid } = calculatePaymentPrincipalInterestSplit(
+      schedulesBefore,
+      schedulesAfter,
+      input.amount,
+      Number(loan.amount),
+      totalAmount
+    );
 
     // Fail-fast auto journal for loan payment
     await recordAutoJournal({
@@ -297,7 +316,12 @@ export async function updateLoanPayment(
   let after: PaymentRow | null = null;
 
   await database.transaction(async () => {
-    const loan = await database.query("SELECT * FROM loans WHERE id = ? FOR UPDATE").get<LoanRow>(loanId);
+    const loan = await database.query(`
+      SELECT l.*, COALESCE(m.name, l.name) as borrower_name
+      FROM loans l
+      LEFT JOIN members m ON l.memberId = m.id
+      WHERE l.id = ? AND l.deletedAt IS NULL FOR UPDATE OF l
+    `).get(loanId) as (LoanRow & { borrower_name: string }) | null;
     if (!loan) {
       throw new ServiceError("Loan not found", 404);
     }
@@ -339,12 +363,44 @@ export async function updateLoanPayment(
       throw new ServiceError("Total pembayaran melebihi jumlah pinjaman", 400);
     }
 
+    // Reverse previous unreversed journal entry before booking updated journal
+    await reverseLoanPaymentJournals(database, paymentId);
+
     await database.run(
       `UPDATE loan_payments SET amount = ?, paymentDate = ?, method = ? WHERE id = ? AND loanId = ?`,
       [nextAmount, nextPaymentDate, nextMethod, paymentId, loanId]
     );
 
+    await rebuildLoanPaymentAllocations(database, loanId, paymentId);
+    const schedulesBefore = await database
+      .query("SELECT id, principalAmount, interestAmount, paidAmount FROM loan_schedules WHERE loanId = ? ORDER BY installmentNo ASC")
+      .all<SchedulePaidSnapshot>(loanId);
+
     await rebuildLoanPaymentAllocations(database, loanId);
+    const schedulesAfter = await database
+      .query("SELECT id, principalAmount, interestAmount, paidAmount FROM loan_schedules WHERE loanId = ? ORDER BY installmentNo ASC")
+      .all<SchedulePaidSnapshot>(loanId);
+
+    const kasCode = nextMethod === 'Cash' ? '11101' : '11102';
+    const { principalPaid, interestPaid } = calculatePaymentPrincipalInterestSplit(
+      schedulesBefore,
+      schedulesAfter,
+      nextAmount,
+      Number(loan.amount),
+      totalAmount
+    );
+
+    await recordAutoJournal({
+      transaction_date: nextPaymentDate,
+      description: `Pembayaran Cicilan Pinjaman — ${loan.borrower_name}`,
+      reference_type: 'loan_payment',
+      reference_id: paymentId,
+      lines: [
+        { account_code: kasCode, debit: nextAmount },
+        { account_code: '11201', credit: principalPaid },
+        { account_code: '41101', credit: interestPaid }
+      ]
+    });
 
     after = await database
       .query("SELECT id, loanId, amount, paymentDate, method FROM loan_payments WHERE id = ?")
@@ -365,7 +421,9 @@ export async function deleteLoanPayment(
   let before: PaymentRow | null = null;
 
   await database.transaction(async () => {
-    const loan = await database.query("SELECT * FROM loans WHERE id = ? FOR UPDATE").get<LoanRow>(loanId);
+    const loan = await database
+      .query("SELECT * FROM loans WHERE id = ? AND deletedAt IS NULL FOR UPDATE")
+      .get<LoanRow>(loanId);
     if (!loan) {
       throw new ServiceError("Loan not found", 404);
     }
@@ -381,6 +439,9 @@ export async function deleteLoanPayment(
       throw new ServiceError("Pembayaran tidak ditemukan", 404);
     }
     before = existing;
+
+    // Reverse unreversed journal entry atomically within the same transaction
+    await reverseLoanPaymentJournals(database, paymentId);
 
     await database.run(`DELETE FROM loan_payments WHERE id = ? AND loanId = ?`, [paymentId, loanId]);
     await rebuildLoanPaymentAllocations(database, loanId);
