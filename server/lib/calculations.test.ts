@@ -615,5 +615,36 @@ describe("Pure Calculation Logic (Database-Independent)", () => {
       expect(quote.remainingPrincipal).toBe(2_000_000);
       expect(quote.totalPayoffAmount).toBe(2_150_000);
     });
+
+    test("simulateLoanPaymentAllocations does not retroactively assess late fee on payroll payments", () => {
+      const schedules = [
+        {
+          id: "s-1",
+          installmentNo: 1,
+          dueDate: "2039-11-25",
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+        },
+      ];
+      const payments = [
+        { id: "p-payroll", amount: 550_000, paymentDate: "2039-11-30", paymentType: "payroll" },
+      ];
+
+      const sim = simulateLoanPaymentAllocations(schedules, payments, {
+        dendaPercent: 0.5,
+        tolerance: 100,
+      });
+
+      expect(sim.totalAssessedLateFee).toBe(0);
+      expect(sim.schedules[0].status).toBe("Paid");
+      expect(sim.schedules[0].lateFee).toBe(0);
+      expect(sim.paymentAllocations.get("p-payroll")).toEqual({
+        paymentId: "p-payroll",
+        lateFeePaid: 0,
+        interestPaid: 50_000,
+        principalPaid: 500_000,
+        unallocated: 0,
+      });
+    });
   });
 });

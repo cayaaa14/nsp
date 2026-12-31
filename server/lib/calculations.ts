@@ -526,6 +526,7 @@ export interface LoanAllocationPaymentInput {
   id: string;
   amount: number;
   paymentDate: string | Date;
+  paymentType?: string | null;
 }
 
 export interface SimulatedScheduleState {
@@ -596,10 +597,13 @@ export function simulateLoanPaymentAllocations(
       if (remaining <= 0) break;
       if (state.status === "Paid") continue;
 
-      const assessedLateFee = Math.max(
-        state.lateFee,
-        calculateScheduleLateFee(state.principalAmount, state.dueDate, payment.paymentDate, dendaPercent)
-      );
+      const assessedLateFee =
+        payment.paymentType === "payroll"
+          ? state.lateFee
+          : Math.max(
+              state.lateFee,
+              calculateScheduleLateFee(state.principalAmount, state.dueDate, payment.paymentDate, dendaPercent)
+            );
       const remainingLateFee = Math.max(0, assessedLateFee - state.paidLateFee);
       const remainingInterest = Math.max(0, state.interestAmount - state.paidInterest);
       const remainingPrincipal = Math.max(0, state.principalAmount - state.paidPrincipal);

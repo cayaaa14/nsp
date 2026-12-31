@@ -5,7 +5,6 @@ import { ServiceError } from "../errors";
 import { recordAutoJournal } from "../accountingService";
 import {
   calculateMaxPayableLoanAmount,
-  calculateScheduleLateFee,
   calculateScheduleRemainingWithLateFee,
   getPaymentTolerance,
   simulateLoanPaymentAllocations,
@@ -33,6 +32,7 @@ type PaymentRow = {
   amount: number;
   paymentDate: string;
   method: string;
+  paymentType?: string | null;
 };
 
 async function getDendaPercent(database: Db): Promise<number> {
@@ -79,7 +79,7 @@ export async function rebuildLoanPaymentAllocations(
 
   const payments = await database
     .query(
-      `SELECT id, loanId, amount, paymentDate, method FROM loan_payments
+      `SELECT id, loanId, amount, paymentDate, method, paymentType FROM loan_payments
        WHERE loanId = ?
        ORDER BY paymentDate ASC, id ASC`
     )
@@ -185,7 +185,7 @@ export async function recordLoanPayment(
 
     const existingPayments = await database
       .query(
-        `SELECT id, loanId, amount, paymentDate, method
+        `SELECT id, loanId, amount, paymentDate, method, paymentType
          FROM loan_payments
          WHERE loanId = ?
          ORDER BY paymentDate ASC, id ASC`
@@ -311,7 +311,7 @@ export async function updateLoanPayment(
 
     const otherPayments = await database
       .query(
-        `SELECT id, loanId, amount, paymentDate, method
+        `SELECT id, loanId, amount, paymentDate, method, paymentType
          FROM loan_payments
          WHERE loanId = ? AND id != ?
          ORDER BY paymentDate ASC, id ASC`
@@ -713,7 +713,6 @@ export async function settleLoanPayroll(
       }
     }
 
-    const dendaPercent = await getDendaPercent(database);
     let totalPrincipal = 0;
     let totalInterest = 0;
     let totalLateFee = 0;
@@ -721,15 +720,12 @@ export async function settleLoanPayroll(
     const affectedLoanIds = new Set<string>();
     const uniqueBorrowers = new Set<string>();
 
-    // 3. Catat pembayaran dan lunasi jadwal (termasuk denda keterlambatan jika jatuh tempo)
+    // 3. Catat pembayaran payroll dan lunasi jadwal (hanya memperhitungkan denda yang sudah tercatat sebelumnya,
+    //    tidak mengenakan denda baru untuk settlement potong gaji dalam periode yang sama)
     for (const schedule of pendingSchedules) {
       const p = Number(schedule.principal_amount || 0);
       const i = Number(schedule.interest_amount || 0);
-      const existingLateFee = Math.max(0, Number(schedule.late_fee || 0));
-      const effectiveLateFee = Math.max(
-        existingLateFee,
-        calculateScheduleLateFee(p, schedule.due_date, effectiveDate, dendaPercent)
-      );
+      const effectiveLateFee = Math.max(0, Number(schedule.late_fee || 0));
       const installmentTotal = p + i + effectiveLateFee;
       const alreadyPaid = Math.max(0, Number(schedule.paid_amount || 0));
       const {
@@ -742,8 +738,8 @@ export async function settleLoanPayroll(
       if (remainingAmount > 0) {
         const paymentId = crypto.randomUUID();
         await database.prepare(`
-          INSERT INTO loan_payments (id, loanId, amount, paymentDate, method)
-          VALUES (?, ?, ?, ?, 'Transfer')
+          INSERT INTO loan_payments (id, loanId, amount, paymentDate, method, paymentType)
+          VALUES (?, ?, ?, ?, 'Transfer', 'payroll')
         `).run(paymentId, schedule.loan_id, remainingAmount, effectiveDate);
 
         totalLateFee += remainingLateFee;
