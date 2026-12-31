@@ -864,4 +864,110 @@ describe("loanService", () => {
       await cleanupTestLoan(loanId, memberId);
     }
   });
+
+  test("late installment payment allows late fee above base totalAmount, books 42102 journal, and reaches Lunas (#414)", async () => {
+    const origDenda = (await db
+      .query("SELECT value FROM settings WHERE key = 'denda'")
+      .get()) as { value: string } | null;
+    await db.run(
+      "INSERT INTO settings (key, value) VALUES ('denda', '5') ON CONFLICT (key) DO UPDATE SET value = '5'"
+    );
+
+    const memberId = crypto.randomUUID();
+    const loanId = crypto.randomUUID();
+    const loanName = `Late Fee Payoff ${memberId}`;
+
+    await db.run(
+      `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [memberId, loanName, "Anggota", "Aktif", "01 Jan 2026", 100000, 0, 0, 100000]
+    );
+    await db.run(
+      `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt, approvedAt, totalAmount, interestAmount, totalInstallments, scheduleGenerated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        loanId,
+        memberId,
+        loanName,
+        1_000_000,
+        2,
+        "Test Late Fee",
+        "Disetujui",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z",
+        1_100_000,
+        100_000,
+        2,
+        true,
+      ]
+    );
+
+    await db.run(
+      `INSERT INTO loan_schedules (id, loanId, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, lateFee, status)
+       VALUES (?, ?, 1, '2026-01-10', 500000, 50000, 0, 0, 'Pending'),
+              (?, ?, 2, '2026-02-10', 500000, 50000, 0, 0, 'Pending')`,
+      [crypto.randomUUID(), loanId, crypto.randomUUID(), loanId]
+    );
+
+    try {
+      // Pay installment 1 late (10 days overdue): 500,000 principal + 50,000 interest + 25,000 late fee (5% of 500,000)
+      const { id: pay1Id } = await recordLoanPayment(db, loanId, {
+        amount: 575_000,
+        method: "Transfer",
+        paymentDate: "2026-01-20",
+      });
+
+      const sched1 = await db
+        .query("SELECT paidAmount, lateFee, status FROM loan_schedules WHERE loanId = ? AND installmentNo = 1")
+        .get<{ paidAmount: number; lateFee: number; status: string }>(loanId);
+      expect(Number(sched1?.paidAmount)).toBe(575_000);
+      expect(Number(sched1?.lateFee)).toBe(25_000);
+      expect(sched1?.status).toBe("Paid");
+
+      // Verify journal splits into 11102 (Dr 575k), 11201 (Cr 500k), 41101 (Cr 50k), and 42102 (Cr 25k)
+      const pay1Lines = await db
+        .query(
+          `SELECT a.code, jl.debit, jl.credit
+           FROM journal_lines jl
+           JOIN journal_entries je ON je.id = jl.journal_entry_id
+           JOIN accounts a ON a.id = jl.account_id
+           WHERE je.reference_type = 'loan_payment' AND je.reference_id = ?`
+        )
+        .all<{ code: string; debit: number; credit: number }>(pay1Id);
+      const lineByCode = new Map(pay1Lines.map((l) => [l.code, { debit: Number(l.debit), credit: Number(l.credit) }]));
+      expect(lineByCode.get("11102")?.debit).toBe(575_000);
+      expect(lineByCode.get("11201")?.credit).toBe(500_000);
+      expect(lineByCode.get("41101")?.credit).toBe(50_000);
+      expect(lineByCode.get("42102")?.credit).toBe(25_000);
+
+      // Overpayment beyond totalAmount + assessed lateFee (550,001 > remaining 550,000) is still rejected
+      await expect(
+        recordLoanPayment(db, loanId, {
+          amount: 550_001,
+          method: "Transfer",
+          paymentDate: "2026-02-10",
+        })
+      ).rejects.toMatchObject({ message: "Total pembayaran melebihi jumlah pinjaman" });
+
+      // Pay installment 2 on time (550,000) -> loan must reach Lunas even though total paid is 1,125,000 > 1,100,000
+      await recordLoanPayment(db, loanId, {
+        amount: 550_000,
+        method: "Transfer",
+        paymentDate: "2026-02-10",
+      });
+
+      const finalLoan = await db
+        .query("SELECT status, paidInstallments FROM loans WHERE id = ?")
+        .get<{ status: string; paidInstallments: number }>(loanId);
+      expect(finalLoan?.status).toBe("Lunas");
+      expect(Number(finalLoan?.paidInstallments)).toBe(2);
+    } finally {
+      if (origDenda) {
+        await db.run("UPDATE settings SET value = ? WHERE key = 'denda'", [origDenda.value]);
+      } else {
+        await db.run("DELETE FROM settings WHERE key = 'denda'");
+      }
+      await cleanupTestLoan(loanId, memberId);
+    }
+  });
 });

@@ -3,7 +3,14 @@ import type { LoanRow, LoanScheduleRow, LoanPaymentRow } from "../../db/entities
 import { resolveCalendarDateIso } from "../../lib/dates";
 import { ServiceError } from "../errors";
 import { recordAutoJournal } from "../accountingService";
-import { calculateScheduleRemainingSplit, getPaymentTolerance } from "../../lib/calculations";
+import {
+  calculateMaxPayableLoanAmount,
+  calculateScheduleLateFee,
+  calculateScheduleRemainingWithLateFee,
+  getPaymentTolerance,
+  simulateLoanPaymentAllocations,
+  type PaymentAllocationBreakdown,
+} from "../../lib/calculations";
 import { resolveLoanTotalAmount } from "./loanHelpers";
 
 export type RecordPaymentInput = {
@@ -28,11 +35,22 @@ type PaymentRow = {
   method: string;
 };
 
+async function getDendaPercent(database: Db): Promise<number> {
+  const dendaSetting = await database
+    .query("SELECT value FROM settings WHERE key = 'denda'")
+    .get<{ value: string }>();
+  return parseFloat(dendaSetting?.value || "0") || 0;
+}
+
 /**
  * Reset schedule allocations and re-apply all payments in chronological order.
- * Keeps loan_payments rows as source of truth after edit/delete.
+ * Uses the unified waterfall allocation engine (denda -> bunga -> pokok) so
+ * subledger schedules and accounting journals stay strictly consistent.
  */
-export async function rebuildLoanPaymentAllocations(database: Db, loanId: string): Promise<void> {
+export async function rebuildLoanPaymentAllocations(
+  database: Db,
+  loanId: string
+): Promise<Map<string, PaymentAllocationBreakdown>> {
   const loan = await database.query("SELECT * FROM loans WHERE id = ?").get<LoanRow>(loanId);
   if (!loan) {
     throw new ServiceError("Loan not found", 404);
@@ -40,16 +58,8 @@ export async function rebuildLoanPaymentAllocations(database: Db, loanId: string
 
   // Early settled loans must preserve their settled state and waived interest
   if (loan.earlySettledAt) {
-    return;
+    return new Map();
   }
-
-  // Reset schedules
-  await database.run(
-    `UPDATE loan_schedules
-     SET paidAmount = 0, status = 'Pending', updatedAt = CURRENT_TIMESTAMP
-     WHERE loanId = ?`,
-    [loanId]
-  );
 
   // Reset loan status away from Lunas/Macet while rebuilding (unless no schedule and unpaid)
   if (loan.status === "Lunas" || loan.status === "Macet") {
@@ -57,6 +67,15 @@ export async function rebuildLoanPaymentAllocations(database: Db, loanId: string
   } else {
     await database.run(`UPDATE loans SET paidInstallments = 0 WHERE id = ?`, [loanId]);
   }
+
+  const schedules = await database
+    .query(
+      `SELECT id, installmentNo, dueDate, principalAmount, interestAmount, lateFee
+       FROM loan_schedules
+       WHERE loanId = ?
+       ORDER BY installmentNo ASC`
+    )
+    .all<LoanScheduleRow>(loanId);
 
   const payments = await database
     .query(
@@ -67,31 +86,33 @@ export async function rebuildLoanPaymentAllocations(database: Db, loanId: string
     .all<PaymentRow>(loanId);
 
   const totalAmount = await resolveLoanTotalAmount(database, loan);
-  let totalPaid = 0;
+  const dendaPercent = await getDendaPercent(database);
+  const tolerance = getPaymentTolerance();
 
-  for (const payment of payments) {
-    totalPaid += Number(payment.amount);
-    await allocatePaymentToSchedules(database, loanId, Number(payment.amount), payment.paymentDate);
+  const { schedules: simulatedSchedules, paymentAllocations, totalAssessedLateFee } =
+    simulateLoanPaymentAllocations(schedules, payments, { dendaPercent, tolerance });
+
+  for (const state of simulatedSchedules) {
+    await database.run(
+      `UPDATE loan_schedules
+       SET paidAmount = ?, lateFee = ?, status = ?, updatedAt = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [state.paidAmount, state.lateFee, state.status, state.id]
+    );
   }
 
-  const paidInstallmentCount = await database
-    .query(`SELECT COUNT(*) as count FROM loan_schedules WHERE loanId = ? AND status = 'Paid'`)
-    .get<{ count: number }>(loanId);
+  const totalPaid = payments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+  const paidInstallmentCount = simulatedSchedules.filter((s) => s.status === "Paid").length;
+
   await database.run(`UPDATE loans SET paidInstallments = ? WHERE id = ?`, [
-    Number(paidInstallmentCount?.count || 0),
+    paidInstallmentCount,
     loanId,
   ]);
 
-  const scheduleCount = await database
-    .query(`SELECT COUNT(*) as count FROM loan_schedules WHERE loanId = ?`)
-    .get<{ count: number }>(loanId);
+  if (simulatedSchedules.length > 0) {
+    const remainingPending = simulatedSchedules.filter((s) => s.status !== "Paid").length;
 
-  if (Number(scheduleCount?.count || 0) > 0) {
-    const remainingPending = await database
-      .query(`SELECT COUNT(*) as count FROM loan_schedules WHERE loanId = ? AND status IN ('Pending', 'Late')`)
-      .get<{ count: number }>(loanId);
-
-    if (Number(remainingPending?.count || 0) === 0 && payments.length > 0) {
+    if (remainingPending === 0 && payments.length > 0) {
       await database.run(`UPDATE loans SET status = 'Lunas', paidInstallments = totalInstallments WHERE id = ?`, [
         loanId,
       ]);
@@ -120,67 +141,17 @@ export async function rebuildLoanPaymentAllocations(database: Db, loanId: string
         );
       } else if (loan.status === "Lunas" || loan.status === "Macet") {
         // already reset to Disetujui above when rebuilding
-      } else if (payments.length > 0 && (totalAmount - totalPaid) > getPaymentTolerance()) {
+      } else if (payments.length > 0 && (totalAmount + totalAssessedLateFee - totalPaid) > tolerance) {
         await database.run(`UPDATE loans SET status = 'Disetujui' WHERE id = ? AND status = 'Lunas'`, [loanId]);
       }
     }
-  } else if ((totalAmount - totalPaid) <= getPaymentTolerance() && payments.length > 0) {
+  } else if ((totalAmount - totalPaid) <= tolerance && payments.length > 0) {
     await database.run(`UPDATE loans SET status = 'Lunas' WHERE id = ?`, [loanId]);
-  } else if (loan.status === "Lunas" && (totalAmount - totalPaid) > getPaymentTolerance()) {
+  } else if (loan.status === "Lunas" && (totalAmount - totalPaid) > tolerance) {
     await database.run(`UPDATE loans SET status = 'Disetujui' WHERE id = ?`, [loanId]);
   }
-}
 
-async function allocatePaymentToSchedules(
-  database: Db,
-  loanId: string,
-  amount: number,
-  paymentDateIso: string
-): Promise<void> {
-  let allocatedAmount = amount;
-  const schedules = await database
-    .query(
-      `SELECT * FROM loan_schedules
-       WHERE loanId = ? AND status IN ('Pending', 'Late')
-       ORDER BY installmentNo ASC`
-    )
-    .all<LoanScheduleRow>(loanId);
-
-  if (schedules.length === 0) return;
-
-  const asOf = new Date(paymentDateIso);
-  const dendaSetting = await database
-    .query("SELECT value FROM settings WHERE key = 'denda'")
-    .get<{ value: string }>();
-  const dendaPercent = parseFloat(dendaSetting?.value || "0");
-  const tolerance = getPaymentTolerance();
-
-  for (const schedule of schedules) {
-    if (allocatedAmount <= 0) break;
-
-    const dueDate = new Date(schedule.dueDate);
-    const daysLate = Math.floor((asOf.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-    const lateFee =
-      daysLate > 0 ? Math.round(Number(schedule.principalAmount) * (dendaPercent / 100)) : 0;
-
-    const totalDue = Number(schedule.principalAmount) + Number(schedule.interestAmount) + lateFee;
-    const paymentForThisInstallment = Math.min(
-      allocatedAmount,
-      totalDue - Number(schedule.paidAmount || 0)
-    );
-
-    if (paymentForThisInstallment <= 0) continue;
-
-    const newPaidAmount = Number(schedule.paidAmount || 0) + paymentForThisInstallment;
-    const isFullyPaid = (totalDue - newPaidAmount) <= tolerance;
-
-    await database.run(
-      `UPDATE loan_schedules SET paidAmount = ?, status = ?, updatedAt = CURRENT_TIMESTAMP WHERE id = ?`,
-      [newPaidAmount, isFullyPaid ? "Paid" : "Pending", schedule.id]
-    );
-
-    allocatedAmount -= paymentForThisInstallment;
-  }
+  return paymentAllocations;
 }
 
 export async function recordLoanPayment(
@@ -202,22 +173,41 @@ export async function recordLoanPayment(
       throw new ServiceError("Loan not found", 404);
     }
 
-    const totalAmount = await resolveLoanTotalAmount(database, loan);
-    const paid = Number(
-      (
-        await database
-          .query("SELECT SUM(amount) as paid FROM loan_payments WHERE loanId = ?")
-          .get<{ paid: number | null }>(loanId)
-      )?.paid || 0
+    const baseTotalAmount = await resolveLoanTotalAmount(database, loan);
+    const existingSchedules = await database
+      .query(
+        `SELECT id, installmentNo, dueDate, principalAmount, interestAmount, lateFee
+         FROM loan_schedules
+         WHERE loanId = ?
+         ORDER BY installmentNo ASC`
+      )
+      .all<LoanScheduleRow>(loanId);
+
+    const existingPayments = await database
+      .query(
+        `SELECT id, loanId, amount, paymentDate, method
+         FROM loan_payments
+         WHERE loanId = ?
+         ORDER BY paymentDate ASC, id ASC`
+      )
+      .all<PaymentRow>(loanId);
+
+    const paid = existingPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const dendaPercent = await getDendaPercent(database);
+    const { maxPayableAmount } = calculateMaxPayableLoanAmount(
+      existingSchedules,
+      existingPayments,
+      {
+        baseTotalAmount,
+        dendaPercent,
+        asOfDate: paymentDate,
+        tolerance: getPaymentTolerance(),
+      }
     );
 
-    if (paid + input.amount > totalAmount) {
+    if (paid + input.amount > maxPayableAmount) {
       throw new ServiceError("Total pembayaran melebihi jumlah pinjaman");
     }
-
-    const schedulesBefore = await database
-      .query("SELECT id, principalAmount, interestAmount, paidAmount FROM loan_schedules WHERE loanId = ? ORDER BY installmentNo ASC")
-      .all<{ id: string; principalAmount: number; interestAmount: number; paidAmount: number }>(loanId);
 
     await database
       .prepare(
@@ -226,47 +216,36 @@ export async function recordLoanPayment(
       )
       .run(id, loanId, input.amount, paymentDate, input.method);
 
-    await rebuildLoanPaymentAllocations(database, loanId);
+    const paymentAllocations = await rebuildLoanPaymentAllocations(database, loanId);
 
-    const schedulesAfter = await database
-      .query("SELECT id, principalAmount, interestAmount, paidAmount FROM loan_schedules WHERE loanId = ? ORDER BY installmentNo ASC")
-      .all<{ id: string; principalAmount: number; interestAmount: number; paidAmount: number }>(loanId);
-    
-    // Otomatisasi Jurnal
+    // Otomatisasi Jurnal menggunakan hasil alokasi denda -> bunga -> pokok yang sama dengan subledger
     const kasCode = input.method === 'Cash' ? '11101' : '11102';
     let principalPaid = 0;
     let interestPaid = 0;
+    let lateFeePaid = 0;
 
-    if (schedulesBefore.length > 0) {
-      const scheduleAfterMap = new Map(schedulesAfter.map(s => [s.id, s]));
-      for (const sBefore of schedulesBefore) {
-        const sAfter = scheduleAfterMap.get(sBefore.id);
-        if (!sAfter) continue;
-
-        const P = Number(sBefore.principalAmount || 0);
-        const I = Number(sBefore.interestAmount || 0);
-
-        const paidBefore = Number(sBefore.paidAmount || 0);
-        const paidAfter = Number(sAfter.paidAmount || 0);
-
-        const interestBefore = Math.min(I, paidBefore);
-        const principalBefore = Math.max(0, Math.min(P, paidBefore - I));
-
-        const interestAfter = Math.min(I, paidAfter);
-        const principalAfter = Math.max(0, Math.min(P, paidAfter - I));
-
-        interestPaid += (interestAfter - interestBefore);
-        principalPaid += (principalAfter - principalBefore);
-      }
-
-      const allocated = principalPaid + interestPaid;
-      if (allocated < input.amount) {
-        principalPaid += (input.amount - allocated);
-      }
+    const breakdown = paymentAllocations.get(id);
+    if (existingSchedules.length > 0 && breakdown) {
+      lateFeePaid = breakdown.lateFeePaid;
+      interestPaid = breakdown.interestPaid;
+      principalPaid = breakdown.principalPaid + breakdown.unallocated;
     } else {
-      const principalRatio = Number(loan.amount) / totalAmount;
+      const principalRatio = baseTotalAmount > 0 ? Number(loan.amount) / baseTotalAmount : 1;
       principalPaid = Math.round(input.amount * principalRatio);
       interestPaid = input.amount - principalPaid;
+    }
+
+    const journalLines: Array<{ account_code: string; debit?: number; credit?: number }> = [
+      { account_code: kasCode, debit: input.amount }, // Kas Masuk
+    ];
+    if (principalPaid > 0) {
+      journalLines.push({ account_code: '11201', credit: principalPaid }); // Piutang Berkurang
+    }
+    if (interestPaid > 0) {
+      journalLines.push({ account_code: '41101', credit: interestPaid }); // Pendapatan Bunga
+    }
+    if (lateFeePaid > 0) {
+      journalLines.push({ account_code: '42102', credit: lateFeePaid }); // Pendapatan Denda
     }
 
     // Fail-fast auto journal for loan payment
@@ -275,11 +254,7 @@ export async function recordLoanPayment(
       description: `Pembayaran Cicilan Pinjaman — ${loan.borrower_name}`,
       reference_type: 'loan_payment',
       reference_id: id,
-      lines: [
-        { account_code: kasCode, debit: input.amount }, // Kas Masuk
-        { account_code: '11201', credit: principalPaid }, // Piutang Berkurang
-        { account_code: '41101', credit: interestPaid } // Pendapatan Bunga
-      ]
+      lines: journalLines,
     });
   })();
 
@@ -324,18 +299,39 @@ export async function updateLoanPayment(
       ? resolveCalendarDateIso(input.paymentDate)
       : existing.paymentDate;
 
-    const totalAmount = await resolveLoanTotalAmount(database, loan);
-    const otherPaid = Number(
-      (
-        await database
-          .query(
-            "SELECT COALESCE(SUM(amount), 0) as paid FROM loan_payments WHERE loanId = ? AND id != ?"
-          )
-          .get<{ paid: number }>(loanId, paymentId)
-      )?.paid || 0
+    const baseTotalAmount = await resolveLoanTotalAmount(database, loan);
+    const existingSchedules = await database
+      .query(
+        `SELECT id, installmentNo, dueDate, principalAmount, interestAmount, lateFee
+         FROM loan_schedules
+         WHERE loanId = ?
+         ORDER BY installmentNo ASC`
+      )
+      .all<LoanScheduleRow>(loanId);
+
+    const otherPayments = await database
+      .query(
+        `SELECT id, loanId, amount, paymentDate, method
+         FROM loan_payments
+         WHERE loanId = ? AND id != ?
+         ORDER BY paymentDate ASC, id ASC`
+      )
+      .all<PaymentRow>(loanId, paymentId);
+
+    const otherPaid = otherPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const dendaPercent = await getDendaPercent(database);
+    const { maxPayableAmount } = calculateMaxPayableLoanAmount(
+      existingSchedules,
+      otherPayments,
+      {
+        baseTotalAmount,
+        dendaPercent,
+        asOfDate: nextPaymentDate,
+        tolerance: getPaymentTolerance(),
+      }
     );
 
-    if (otherPaid + nextAmount > totalAmount) {
+    if (otherPaid + nextAmount > maxPayableAmount) {
       throw new ServiceError("Total pembayaran melebihi jumlah pinjaman", 400);
     }
 
@@ -579,6 +575,7 @@ export interface SettleLoanPayrollResult {
   settledBorrowersCount: number;
   totalPrincipal: number;
   totalInterest: number;
+  totalLateFee: number;
   totalSettledAmount: number;
   journalEntryId: string | null;
 }
@@ -672,8 +669,10 @@ export async function settleLoanPayroll(
         ls.id as schedule_id,
         ls.loanid as loan_id,
         ls.installmentno as installment_no,
+        ls.duedate as due_date,
         COALESCE(ls.principalamount, 0) as principal_amount,
         COALESCE(ls.interestamount, 0) as interest_amount,
+        COALESCE(ls.latefee, 0) as late_fee,
         COALESCE(ls.paidamount, 0) as paid_amount,
         l.memberid as member_id,
         COALESCE(m.name, l.name) as borrower_name
@@ -688,8 +687,10 @@ export async function settleLoanPayroll(
       schedule_id: string;
       loan_id: string;
       installment_no: number;
+      due_date: string;
       principal_amount: number;
       interest_amount: number;
+      late_fee: number;
       paid_amount: number;
       member_id: string;
       borrower_name: string;
@@ -712,20 +713,31 @@ export async function settleLoanPayroll(
       }
     }
 
+    const dendaPercent = await getDendaPercent(database);
     let totalPrincipal = 0;
     let totalInterest = 0;
+    let totalLateFee = 0;
     let totalSettledAmount = 0;
     const affectedLoanIds = new Set<string>();
     const uniqueBorrowers = new Set<string>();
 
-    // 3. Catat pembayaran dan lunasi jadwal
+    // 3. Catat pembayaran dan lunasi jadwal (termasuk denda keterlambatan jika jatuh tempo)
     for (const schedule of pendingSchedules) {
       const p = Number(schedule.principal_amount || 0);
       const i = Number(schedule.interest_amount || 0);
-      const installmentTotal = p + i;
+      const existingLateFee = Math.max(0, Number(schedule.late_fee || 0));
+      const effectiveLateFee = Math.max(
+        existingLateFee,
+        calculateScheduleLateFee(p, schedule.due_date, effectiveDate, dendaPercent)
+      );
+      const installmentTotal = p + i + effectiveLateFee;
       const alreadyPaid = Math.max(0, Number(schedule.paid_amount || 0));
-      const { remainingPrincipal, remainingInterest, remainingTotal: remainingAmount } =
-        calculateScheduleRemainingSplit(p, i, alreadyPaid);
+      const {
+        remainingLateFee,
+        remainingPrincipal,
+        remainingInterest,
+        remainingTotal: remainingAmount,
+      } = calculateScheduleRemainingWithLateFee(p, i, alreadyPaid, effectiveLateFee);
 
       if (remainingAmount > 0) {
         const paymentId = crypto.randomUUID();
@@ -734,6 +746,7 @@ export async function settleLoanPayroll(
           VALUES (?, ?, ?, ?, 'Transfer')
         `).run(paymentId, schedule.loan_id, remainingAmount, effectiveDate);
 
+        totalLateFee += remainingLateFee;
         totalPrincipal += remainingPrincipal;
         totalInterest += remainingInterest;
         totalSettledAmount += remainingAmount;
@@ -741,9 +754,9 @@ export async function settleLoanPayroll(
 
       await database.prepare(`
         UPDATE loan_schedules
-        SET paidamount = ?, status = 'Paid', paidat = ?, updatedat = CURRENT_TIMESTAMP
+        SET paidamount = ?, latefee = ?, status = 'Paid', paidat = ?, updatedat = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(Math.max(installmentTotal, alreadyPaid), effectiveDate, schedule.schedule_id);
+      `).run(Math.max(installmentTotal, alreadyPaid), effectiveLateFee, effectiveDate, schedule.schedule_id);
 
       affectedLoanIds.add(schedule.loan_id);
       uniqueBorrowers.add(schedule.member_id || schedule.borrower_name);
@@ -815,6 +828,14 @@ export async function settleLoanPayroll(
         });
       }
 
+      if (totalLateFee > 0) {
+        lines.push({
+          account_code: '42102',
+          credit: totalLateFee,
+          description: `Pendapatan Denda Pinjaman Payroll Periode ${periodMonth}`,
+        });
+      }
+
       journalEntryId = await recordAutoJournal({
         transaction_date: effectiveDate,
         description: `Pelunasan Payroll Potong Gaji Pinjaman Periode ${periodMonth} (${uniqueBorrowers.size} Peminjam)`,
@@ -830,6 +851,7 @@ export async function settleLoanPayroll(
       settledBorrowersCount: uniqueBorrowers.size,
       totalPrincipal,
       totalInterest,
+      totalLateFee,
       totalSettledAmount,
       journalEntryId,
     };

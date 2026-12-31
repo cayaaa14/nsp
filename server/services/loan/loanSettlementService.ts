@@ -36,7 +36,7 @@ export async function getEarlySettlementQuote(
 
   const schedules = await database
     .query(
-      `SELECT id, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, status
+      `SELECT id, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, lateFee, status
        FROM loan_schedules
        WHERE loanId = ?
        ORDER BY installmentNo ASC`
@@ -95,7 +95,7 @@ export async function recordEarlySettlement(
 
     const schedules = await database
       .query(
-        `SELECT id, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, status
+        `SELECT id, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, lateFee, status
          FROM loan_schedules
          WHERE loanId = ?
          ORDER BY installmentNo ASC`
@@ -152,20 +152,23 @@ export async function recordEarlySettlement(
       const originalInterest = Number(scheduleRow?.interestAmount || 0);
       const principal = Number(scheduleRow?.principalAmount || 0);
 
+      const existingLateFee = Math.max(0, Math.round(Number(scheduleRow?.lateFee || 0)));
+      const effectiveLateFee = Math.max(existingLateFee, d.lateFee);
+
       if (d.waivedInterest > 0) {
         const newInterest = Math.max(0, originalInterest - d.waivedInterest);
         await database.run(
           `UPDATE loan_schedules
-           SET interestAmount = ?, paidAmount = ?, status = 'Paid', paidAt = ?, updatedAt = CURRENT_TIMESTAMP
+           SET interestAmount = ?, lateFee = ?, paidAmount = ?, status = 'Paid', paidAt = ?, updatedAt = CURRENT_TIMESTAMP
            WHERE id = ?`,
-          [newInterest, principal + newInterest, paymentDate, d.scheduleId]
+          [newInterest, effectiveLateFee, principal + newInterest + effectiveLateFee, paymentDate, d.scheduleId]
         );
       } else {
         await database.run(
           `UPDATE loan_schedules
-           SET paidAmount = ?, status = 'Paid', paidAt = ?, updatedAt = CURRENT_TIMESTAMP
+           SET lateFee = ?, paidAmount = ?, status = 'Paid', paidAt = ?, updatedAt = CURRENT_TIMESTAMP
            WHERE id = ?`,
-          [principal + originalInterest, paymentDate, d.scheduleId]
+          [effectiveLateFee, principal + originalInterest + effectiveLateFee, paymentDate, d.scheduleId]
         );
       }
     }
