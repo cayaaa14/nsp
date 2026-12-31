@@ -622,3 +622,111 @@ export function calculateEarlySettlementQuote(
     details,
   };
 }
+
+export interface UnjournaledLoanPaymentInput {
+  paymentId: string;
+  loanId: string;
+  memberId: string;
+  paymentAmount: number;
+  paymentDate: string;
+  loanPrincipal: number;
+  loanTenor: string | number | null;
+  loanInterestAmount?: number | null;
+  loanTotalAmount?: number | null;
+}
+
+export interface PaidScheduleMatchInput {
+  id: string;
+  loanId: string;
+  installmentNo: number;
+  principalAmount: number;
+  interestAmount: number;
+  paidAt: string | null;
+}
+
+/**
+ * Attributes interest paid per member for loan_payments that do not have an
+ * individual `reference_type = 'loan_payment'` journal entry (for example,
+ * payments settled via consolidated `loan_payroll_settlement` journals).
+ *
+ * Resolution order per payment:
+ * 1. Exact paid schedule match on (loanId, paidAt === paymentDate) using
+ *    interest-first split (`calculateScheduleRemainingSplit`).
+ * 2. Loan's stored interestAmount / totalAmount ratio when available.
+ * 3. Fallback to `calculateLoanInterest(principal, tenor, bungaRate)` ratio.
+ */
+export function attributeUnjournaledPaymentInterest(
+  payments: UnjournaledLoanPaymentInput[],
+  paidSchedules: PaidScheduleMatchInput[],
+  bungaRate: number
+): Record<string, number> {
+  const toYmd = (val: string | Date | null | undefined): string => {
+    if (!val) return "";
+    if (val instanceof Date) return val.toISOString().slice(0, 10);
+    return String(val).slice(0, 10);
+  };
+
+  const schedulesByKey = new Map<string, PaidScheduleMatchInput[]>();
+  for (const s of paidSchedules) {
+    const key = `${s.loanId}|${toYmd(s.paidAt)}`;
+    const list = schedulesByKey.get(key) ?? [];
+    list.push(s);
+    schedulesByKey.set(key, list);
+  }
+  for (const list of schedulesByKey.values()) {
+    list.sort((a, b) => a.installmentNo - b.installmentNo);
+  }
+
+  const consumedScheduleIds = new Set<string>();
+  const result: Record<string, number> = {};
+
+  for (const p of payments) {
+    const pAmt = Math.max(0, Math.round(Number(p.paymentAmount) || 0));
+    if (pAmt <= 0) continue;
+
+    const key = `${p.loanId}|${toYmd(p.paymentDate)}`;
+    const candidates = (schedulesByKey.get(key) ?? []).filter(
+      (s) => !consumedScheduleIds.has(s.id)
+    );
+
+    let matchedSchedule: PaidScheduleMatchInput | undefined = candidates.find(
+      (s) =>
+        Math.round(Number(s.principalAmount || 0)) + Math.round(Number(s.interestAmount || 0)) ===
+        pAmt
+    );
+    if (!matchedSchedule) {
+      matchedSchedule = candidates.find(
+        (s) =>
+          Math.round(Number(s.principalAmount || 0)) + Math.round(Number(s.interestAmount || 0)) >=
+          pAmt
+      );
+    }
+
+    let interestPaid = 0;
+    if (matchedSchedule) {
+      consumedScheduleIds.add(matchedSchedule.id);
+      const sp = Math.max(0, Math.round(Number(matchedSchedule.principalAmount) || 0));
+      const si = Math.max(0, Math.round(Number(matchedSchedule.interestAmount) || 0));
+      const alreadyPaidBefore = Math.max(0, sp + si - pAmt);
+      interestPaid = calculateScheduleRemainingSplit(sp, si, alreadyPaidBefore).remainingInterest;
+    } else {
+      const storedTotal = Number(p.loanTotalAmount || 0);
+      const storedInterest = p.loanInterestAmount != null ? Number(p.loanInterestAmount) : null;
+      if (storedTotal > 0 && storedInterest != null && storedInterest >= 0) {
+        interestPaid = Math.round(pAmt * (storedInterest / storedTotal));
+      } else {
+        const { interestAmount, totalAmount } = calculateLoanInterest(
+          Number(p.loanPrincipal || 0),
+          p.loanTenor ?? 0,
+          bungaRate
+        );
+        interestPaid = totalAmount > 0 ? Math.round(pAmt * (interestAmount / totalAmount)) : 0;
+      }
+    }
+
+    const mId = p.memberId || "";
+    result[mId] = (result[mId] || 0) + interestPaid;
+  }
+
+  return result;
+}

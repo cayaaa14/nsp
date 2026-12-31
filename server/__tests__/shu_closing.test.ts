@@ -603,6 +603,94 @@ describe('SHU Closing', () => {
 
       await db.run("DELETE FROM members WHERE id = 'scen-deleted'")
     })
+
+    it('should credit jasa pinjaman SHU to members paying via payroll settlement alongside direct payers (#415)', async () => {
+      const PAYROLL_YEAR = '2097'
+      const PAYROLL_PERIOD = `${PAYROLL_YEAR}-03`
+      const directMemberId = 'scen-shu-direct'
+      const payrollMemberId = 'scen-shu-payroll'
+      const directLoanId = 'scen-loan-direct-415'
+      const payrollLoanId = 'scen-loan-payroll-415'
+
+      const cleanup = async () => {
+        await db.run(
+          "DELETE FROM journal_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE reference_id = ? OR reference_id IN (SELECT id FROM loan_payments WHERE loanId IN (?, ?)))",
+          [PAYROLL_PERIOD, directLoanId, payrollLoanId]
+        )
+        await db.run(
+          "DELETE FROM journal_entries WHERE reference_id = ? OR reference_id IN (SELECT id FROM loan_payments WHERE loanId IN (?, ?))",
+          [PAYROLL_PERIOD, directLoanId, payrollLoanId]
+        )
+        await db.run("DELETE FROM loan_payments WHERE loanId IN (?, ?)", [directLoanId, payrollLoanId])
+        await db.run("DELETE FROM loan_schedules WHERE loanId IN (?, ?)", [directLoanId, payrollLoanId])
+        await db.run("DELETE FROM loans WHERE id IN (?, ?)", [directLoanId, payrollLoanId])
+        await db.run("DELETE FROM members WHERE id IN (?, ?)", [directMemberId, payrollMemberId])
+      }
+
+      await cleanup()
+
+      try {
+        await db.run(
+          `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+           VALUES (?, 'Anggota Langsung 415', 'Anggota', 'Aktif', '${PAYROLL_YEAR}-01-01', 100000, 0, 0, 100000),
+                  (?, 'Anggota Payroll 415', 'Anggota', 'Aktif', '${PAYROLL_YEAR}-01-01', 100000, 0, 0, 100000)`,
+          [directMemberId, payrollMemberId]
+        )
+
+        // Direct payer loan: 1 installment (P=500,000, I=100,000)
+        await db.run(
+          `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt, approvedAt, totalAmount, interestAmount, totalInstallments, scheduleGenerated)
+           VALUES (?, ?, 'Anggota Langsung 415', 500000, 1, 'Test Direct', 'Disetujui', '${PAYROLL_YEAR}-01-10', '${PAYROLL_YEAR}-01-10', 600000, 100000, 1, true)`,
+          [directLoanId, directMemberId]
+        )
+        await db.run(
+          `INSERT INTO loan_schedules (id, loanId, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, status)
+           VALUES (?, ?, 1, '${PAYROLL_YEAR}-02-15', 500000, 100000, 0, 'Pending')`,
+          [crypto.randomUUID(), directLoanId]
+        )
+
+        // Payroll payer loan: 1 installment (P=500,000, I=100,000) due in PAYROLL_PERIOD
+        await db.run(
+          `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt, approvedAt, totalAmount, interestAmount, totalInstallments, scheduleGenerated)
+           VALUES (?, ?, 'Anggota Payroll 415', 500000, 1, 'Test Payroll', 'Disetujui', '${PAYROLL_YEAR}-02-10', '${PAYROLL_YEAR}-02-10', 600000, 100000, 1, true)`,
+          [payrollLoanId, payrollMemberId]
+        )
+        await db.run(
+          `INSERT INTO loan_schedules (id, loanId, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, status)
+           VALUES (?, ?, 1, '${PAYROLL_PERIOD}-25', 500000, 100000, 0, 'Pending')`,
+          [crypto.randomUUID(), payrollLoanId]
+        )
+
+        const { recordLoanPayment, settleLoanPayroll } = await import('../services/loanService')
+        const { calculateSHU } = await import('../services/shuService')
+
+        // Direct payment books individual loan_payment journal (41101 = 100,000)
+        await recordLoanPayment(db, directLoanId, {
+          amount: 600_000,
+          method: 'Transfer',
+          paymentDate: `${PAYROLL_YEAR}-02-15`,
+        })
+
+        // Payroll settlement books consolidated loan_payroll_settlement journal (41101 = 100,000)
+        await settleLoanPayroll(db, {
+          periodMonth: PAYROLL_PERIOD,
+          transactionDate: `${PAYROLL_PERIOD}-31`,
+        })
+
+        const shu = await calculateSHU(PAYROLL_YEAR)
+        const directAlloc = shu.alokasiAnggota.find((a) => a.id === directMemberId)
+        const payrollAlloc = shu.alokasiAnggota.find((a) => a.id === payrollMemberId)
+
+        expect(directAlloc).toBeDefined()
+        expect(payrollAlloc).toBeDefined()
+        expect(directAlloc!.loansShare).toBeGreaterThan(0)
+        expect(payrollAlloc!.loansShare).toBeGreaterThan(0)
+        // Both paid identical 100,000 interest -> must receive equal jasa pinjaman share
+        expect(payrollAlloc!.loansShare).toBe(directAlloc!.loansShare)
+      } finally {
+        await cleanup()
+      }
+    })
   })
 
   afterAll(async () => {
