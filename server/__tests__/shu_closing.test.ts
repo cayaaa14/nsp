@@ -605,7 +605,7 @@ describe('SHU Closing', () => {
     })
 
     it('should credit jasa pinjaman SHU to members paying via payroll settlement alongside direct payers (#415)', async () => {
-      const PAYROLL_YEAR = '2097'
+      const PAYROLL_YEAR = '2021'
       const PAYROLL_PERIOD = `${PAYROLL_YEAR}-03`
       const directMemberId = 'scen-shu-direct'
       const payrollMemberId = 'scen-shu-payroll'
