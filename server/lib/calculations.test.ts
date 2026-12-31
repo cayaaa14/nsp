@@ -8,6 +8,7 @@ import {
   calculateEwaFeeFromTiers,
   calculateEwaWithdrawalLimit,
   calculateEarlySettlementQuote,
+  attributeUnjournaledPaymentInterest,
   calculateMaxPayableLoanAmount,
   calculateScheduleLateFee,
   calculateScheduleRemainingSplit,
@@ -431,6 +432,105 @@ describe("Pure Calculation Logic (Database-Independent)", () => {
         remainingPrincipal: 0,
         remainingInterest: 0,
         remainingTotal: 0,
+      });
+    });
+  });
+
+  describe("SHU Unjournaled / Payroll Loan Interest Attribution (#415)", () => {
+    test("attributes exact schedule interest for payroll-settled payments (full and partial)", () => {
+      const payments = [
+        {
+          paymentId: "pay-1",
+          loanId: "loan-1",
+          memberId: "m-1",
+          paymentAmount: 550_000,
+          paymentDate: "2026-03-31",
+          loanPrincipal: 5_000_000,
+          loanTenor: 10,
+        },
+        {
+          paymentId: "pay-2",
+          loanId: "loan-2",
+          memberId: "m-2",
+          paymentAmount: 549_999, // Rp 1 already paid before payroll settlement
+          paymentDate: "2026-03-31",
+          loanPrincipal: 5_000_000,
+          loanTenor: 10,
+        },
+        {
+          paymentId: "pay-3",
+          loanId: "loan-3",
+          memberId: "m-3",
+          paymentAmount: 430_000, // 100k already paid before payroll (covered 30k interest + 70k principal)
+          paymentDate: "2026-03-31",
+          loanPrincipal: 3_000_000,
+          loanTenor: 6,
+        },
+      ];
+
+      const paidSchedules = [
+        {
+          id: "s-1",
+          loanId: "loan-1",
+          installmentNo: 1,
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+          paidAt: "2026-03-31",
+        },
+        {
+          id: "s-2",
+          loanId: "loan-2",
+          installmentNo: 1,
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+          paidAt: "2026-03-31",
+        },
+        {
+          id: "s-3",
+          loanId: "loan-3",
+          installmentNo: 1,
+          principalAmount: 500_000,
+          interestAmount: 30_000,
+          paidAt: "2026-03-31",
+        },
+      ];
+
+      expect(attributeUnjournaledPaymentInterest(payments, paidSchedules, 18)).toEqual({
+        "m-1": 50_000,
+        "m-2": 49_999,
+        "m-3": 0,
+      });
+    });
+
+    test("falls back to stored loan interest ratio or bungaPinjaman setting when no schedule matches", () => {
+      const payments = [
+        {
+          paymentId: "pay-stored",
+          loanId: "loan-stored",
+          memberId: "m-stored",
+          paymentAmount: 110_000,
+          paymentDate: "2026-04-15",
+          loanPrincipal: 1_000_000,
+          loanTenor: 10,
+          loanInterestAmount: 100_000,
+          loanTotalAmount: 1_100_000,
+        },
+        {
+          paymentId: "pay-fallback",
+          loanId: "loan-fallback",
+          memberId: "m-fallback",
+          paymentAmount: 2_040_000,
+          paymentDate: "2026-04-15",
+          loanPrincipal: 2_000_000,
+          loanTenor: 1,
+          loanInterestAmount: null,
+          loanTotalAmount: null,
+        },
+      ];
+
+      expect(attributeUnjournaledPaymentInterest(payments, [], 24)).toEqual({
+        "m-stored": 10_000,
+        "m-fallback": 40_000,
       });
     });
   });
