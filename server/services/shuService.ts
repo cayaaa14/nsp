@@ -2,7 +2,12 @@ import db, { type Db } from '../db'
 import type { ShuCloseRow, ShuAllocationRow, InterestPaymentRow, MemberRow, SettingRow } from '../db/entities'
 import { calculateLoanInterest } from './loanService'
 import { ServiceError } from './errors'
-import { calculateShuDistribution } from '../lib/calculations'
+import {
+  attributeUnjournaledPaymentInterest,
+  calculateShuDistribution,
+  type PaidScheduleMatchInput,
+  type UnjournaledLoanPaymentInput,
+} from '../lib/calculations'
 
 /**
  * Get SHU configuration from settings table.
@@ -262,7 +267,7 @@ export async function calculateSHU(year: string, options?: CalculateSHUOptions) 
   if (hasJournalRevenue) {
     totalRealizedPendapatan = Math.max(0, Math.round(Number(revenueRow?.total || 0)));
 
-    // Realized interest per member from journal entries (Akun 41101)
+    // 2a. Realized interest per member from direct loan_payment journal entries (Akun 41101)
     const memberInterestRows = await db.query(`
       SELECT 
         l.memberId,
@@ -272,41 +277,90 @@ export async function calculateSHU(year: string, options?: CalculateSHUOptions) 
       JOIN journal_entries je ON jl.journal_entry_id = je.id
       JOIN loan_payments lp ON je.reference_id = lp.id AND je.reference_type = 'loan_payment'
       JOIN loans l ON lp.loanId = l.id
-      WHERE a.code = '41101' AND TO_CHAR(je.transaction_date, 'YYYY') = ?
+      WHERE a.code = '41101'
+        AND TO_CHAR(je.transaction_date, 'YYYY') = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM journal_entries r
+          WHERE r.reference_type = 'reversal_of'
+            AND r.reference_id = je.id::text
+        )
       GROUP BY l.memberId
     `).all<{ memberId: string; interestPaid: number | string }>(year);
 
-    let journalInterestTotal = 0;
+    let attributedInterestTotal = 0;
     for (const r of memberInterestRows) {
       const amt = Math.round(Number(r.interestPaid || 0));
       const mId = r.memberId || '';
       memberInterestPaid[mId] = (memberInterestPaid[mId] || 0) + amt;
-      journalInterestTotal += amt;
+      attributedInterestTotal += amt;
     }
 
-    if (journalInterestTotal > totalRealizedPendapatan) {
-      totalRealizedPendapatan = journalInterestTotal;
-    }
+    // 2b. Attribute interest for loan_payments settled without an individual loan_payment journal
+    //     (e.g., consolidated loan_payroll_settlement entries) so payroll borrowers receive SHU jasa pinjaman
+    const unjournaledPayments = await db.query(`
+      SELECT
+        lp.id as "paymentId",
+        lp.loanId as "loanId",
+        l.memberId as "memberId",
+        lp.amount as "paymentAmount",
+        lp.paymentDate::text as "paymentDate",
+        l.amount as "loanPrincipal",
+        l.tenor as "loanTenor",
+        l.interestAmount as "loanInterestAmount",
+        l.totalAmount as "loanTotalAmount"
+      FROM loan_payments lp
+      JOIN loans l ON lp.loanId = l.id
+      WHERE l.deletedAt IS NULL
+        AND TO_CHAR(lp.paymentDate::timestamp, 'YYYY') = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM journal_entries je
+          WHERE je.reference_type = 'loan_payment'
+            AND je.reference_id = lp.id
+            AND NOT EXISTS (
+              SELECT 1 FROM journal_entries r
+              WHERE r.reference_type = 'reversal_of'
+                AND r.reference_id = je.id::text
+            )
+        )
+      ORDER BY lp.paymentDate ASC, lp.id ASC
+    `).all<UnjournaledLoanPaymentInput>(year);
 
-    // Safety fallback: if no member-specific interest journals exist, estimate from loan payments
-    if (journalInterestTotal === 0) {
+    if (unjournaledPayments.length > 0) {
       const bungaSetting = await db.query("SELECT value FROM settings WHERE key = 'bungaPinjaman'").get<{ value: string }>();
       const bungaRate = parseFloat(bungaSetting?.value || '1.5');
-      const payments = await db.query(`
-        SELECT lp.amount as paymentAmount, l.amount as principalAmount, l.tenor, l.memberId
-        FROM loan_payments lp
-        JOIN loans l ON lp.loanId = l.id
-        WHERE TO_CHAR(lp.paymentDate::timestamp, 'YYYY') = ?
-      `).all<InterestPaymentRow>(year);
 
-      for (const p of payments) {
-        const pAmt = Number(p.paymentAmount || 0);
-        const princAmt = Number(p.principalAmount || 0);
-        const mId = p.memberId || '';
-        const { interestAmount, totalAmount } = calculateLoanInterest(princAmt, p.tenor ?? 0, bungaRate);
-        const interestPaid = totalAmount > 0 ? Math.round(pAmt * (interestAmount / totalAmount)) : 0;
-        memberInterestPaid[mId] = (memberInterestPaid[mId] || 0) + interestPaid;
+      const loanIds = Array.from(new Set(unjournaledPayments.map((p) => p.loanId)));
+      const placeholders = loanIds.map(() => '?').join(',');
+      const paidSchedules = await db.query(`
+        SELECT
+          ls.id as "id",
+          ls.loanId as "loanId",
+          ls.installmentNo as "installmentNo",
+          COALESCE(ls.principalAmount, 0) as "principalAmount",
+          COALESCE(ls.interestAmount, 0) as "interestAmount",
+          ls.paidAt::text as "paidAt"
+        FROM loan_schedules ls
+        WHERE ls.loanId IN (${placeholders})
+          AND ls.status = 'Paid'
+          AND ls.paidAt IS NOT NULL
+          AND TO_CHAR(ls.paidAt::timestamp, 'YYYY') = ?
+        ORDER BY ls.installmentNo ASC
+      `).all<PaidScheduleMatchInput>(...loanIds, year);
+
+      const payrollInterestMap = attributeUnjournaledPaymentInterest(
+        unjournaledPayments,
+        paidSchedules,
+        bungaRate
+      );
+
+      for (const [mId, amt] of Object.entries(payrollInterestMap)) {
+        memberInterestPaid[mId] = (memberInterestPaid[mId] || 0) + amt;
+        attributedInterestTotal += amt;
       }
+    }
+
+    if (attributedInterestTotal > totalRealizedPendapatan) {
+      totalRealizedPendapatan = attributedInterestTotal;
     }
   } else {
     // Fallback: calculate dynamically from loan payments and settings if no revenue journals exist

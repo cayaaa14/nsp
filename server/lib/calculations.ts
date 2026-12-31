@@ -390,6 +390,7 @@ export interface EarlySettlementScheduleInput {
   principalAmount: number;
   interestAmount: number;
   paidAmount?: number | null;
+  lateFee?: number | null;
   status?: string | null;
 }
 
@@ -428,6 +429,70 @@ export interface ScheduleRemainingSplit {
   remainingTotal: number;
 }
 
+export interface ScheduleRemainingWithLateFee extends ScheduleRemainingSplit {
+  remainingLateFee: number;
+  paidLateFee: number;
+  paidInterest: number;
+  paidPrincipal: number;
+}
+
+/**
+ * Calculates late fee for a single installment as of a reference date.
+ * Returns 0 when not overdue (daysLate <= 0) or dendaPercent <= 0.
+ */
+export function calculateScheduleLateFee(
+  principalAmount: number,
+  dueDate: string | Date,
+  asOfDate: string | Date,
+  dendaPercent: number
+): number {
+  const rate = Math.max(0, Number(dendaPercent) || 0);
+  if (rate <= 0) return 0;
+  const dueMs = new Date(dueDate).getTime();
+  const asOfMs = new Date(asOfDate).getTime();
+  if (!Number.isFinite(dueMs) || !Number.isFinite(asOfMs)) return 0;
+  const daysLate = Math.floor((asOfMs - dueMs) / (1000 * 60 * 60 * 24));
+  if (daysLate <= 0) return 0;
+  return Math.round(Math.max(0, Number(principalAmount) || 0) * (rate / 100));
+}
+
+/**
+ * Splits remaining unpaid amount of a single installment schedule using the
+ * unified waterfall allocation order: late fee (denda) -> interest (bunga) -> principal (pokok).
+ * Guarantees remainingLateFee + remainingInterest + remainingPrincipal === remainingTotal.
+ */
+export function calculateScheduleRemainingWithLateFee(
+  principalAmount: number,
+  interestAmount: number,
+  paidAmount: number,
+  lateFee = 0
+): ScheduleRemainingWithLateFee {
+  const p = Math.max(0, Math.round(Number(principalAmount) || 0));
+  const i = Math.max(0, Math.round(Number(interestAmount) || 0));
+  const lf = Math.max(0, Math.round(Number(lateFee) || 0));
+  const paid = Math.max(0, Math.round(Number(paidAmount) || 0));
+
+  const paidLateFee = Math.min(lf, paid);
+  const afterLateFee = Math.max(0, paid - paidLateFee);
+  const paidInterest = Math.min(i, afterLateFee);
+  const afterInterest = Math.max(0, afterLateFee - paidInterest);
+  const paidPrincipal = Math.min(p, afterInterest);
+
+  const remainingLateFee = Math.max(0, lf - paidLateFee);
+  const remainingInterest = Math.max(0, i - paidInterest);
+  const remainingPrincipal = Math.max(0, p - paidPrincipal);
+
+  return {
+    remainingLateFee,
+    remainingInterest,
+    remainingPrincipal,
+    remainingTotal: remainingLateFee + remainingInterest + remainingPrincipal,
+    paidLateFee,
+    paidInterest,
+    paidPrincipal,
+  };
+}
+
 /**
  * Splits remaining unpaid amount of a single installment schedule into principal and interest
  * using the cooperative's interest-first allocation rule.
@@ -438,19 +503,201 @@ export function calculateScheduleRemainingSplit(
   interestAmount: number,
   paidAmount: number
 ): ScheduleRemainingSplit {
-  const p = Math.max(0, Math.round(Number(principalAmount) || 0));
-  const i = Math.max(0, Math.round(Number(interestAmount) || 0));
-  const paid = Math.max(0, Math.round(Number(paidAmount) || 0));
-
-  const alreadyPaidInterest = Math.min(i, paid);
-  const alreadyPaidPrincipal = Math.max(0, Math.min(p, paid - i));
-  const remainingPrincipal = Math.max(0, p - alreadyPaidPrincipal);
-  const remainingInterest = Math.max(0, i - alreadyPaidInterest);
+  const { remainingPrincipal, remainingInterest, remainingTotal } =
+    calculateScheduleRemainingWithLateFee(principalAmount, interestAmount, paidAmount, 0);
 
   return {
     remainingPrincipal,
     remainingInterest,
-    remainingTotal: remainingPrincipal + remainingInterest,
+    remainingTotal,
+  };
+}
+
+export interface LoanAllocationScheduleInput {
+  id: string;
+  installmentNo: number;
+  dueDate: string | Date;
+  principalAmount: number;
+  interestAmount: number;
+  lateFee?: number | null;
+}
+
+export interface LoanAllocationPaymentInput {
+  id: string;
+  amount: number;
+  paymentDate: string | Date;
+  paymentType?: string | null;
+}
+
+export interface SimulatedScheduleState {
+  id: string;
+  installmentNo: number;
+  dueDate: string | Date;
+  principalAmount: number;
+  interestAmount: number;
+  lateFee: number;
+  paidLateFee: number;
+  paidInterest: number;
+  paidPrincipal: number;
+  paidAmount: number;
+  status: "Paid" | "Pending";
+}
+
+export interface PaymentAllocationBreakdown {
+  paymentId: string;
+  lateFeePaid: number;
+  interestPaid: number;
+  principalPaid: number;
+  unallocated: number;
+}
+
+export interface LoanAllocationSimulationResult {
+  schedules: SimulatedScheduleState[];
+  paymentAllocations: Map<string, PaymentAllocationBreakdown>;
+  totalAssessedLateFee: number;
+}
+
+/**
+ * Single source of truth for loan payment allocation across schedules and accounting journals.
+ * Replays payments in chronological order using strict waterfall: denda -> bunga -> pokok.
+ */
+export function simulateLoanPaymentAllocations(
+  schedules: LoanAllocationScheduleInput[],
+  payments: LoanAllocationPaymentInput[],
+  options: { dendaPercent?: number; tolerance?: number } = {}
+): LoanAllocationSimulationResult {
+  const dendaPercent = Math.max(0, Number(options.dendaPercent) || 0);
+  const tolerance = Math.max(0, options.tolerance != null ? Number(options.tolerance) : getPaymentTolerance());
+
+  const states: SimulatedScheduleState[] = [...schedules]
+    .sort((a, b) => a.installmentNo - b.installmentNo)
+    .map((s) => ({
+      id: s.id,
+      installmentNo: s.installmentNo,
+      dueDate: s.dueDate,
+      principalAmount: Math.max(0, Math.round(Number(s.principalAmount) || 0)),
+      interestAmount: Math.max(0, Math.round(Number(s.interestAmount) || 0)),
+      lateFee: 0,
+      paidLateFee: 0,
+      paidInterest: 0,
+      paidPrincipal: 0,
+      paidAmount: 0,
+      status: "Pending",
+    }));
+
+  const paymentAllocations = new Map<string, PaymentAllocationBreakdown>();
+
+  for (const payment of payments) {
+    let remaining = Math.max(0, Number(payment.amount) || 0);
+    let lateFeePaid = 0;
+    let interestPaid = 0;
+    let principalPaid = 0;
+
+    for (const state of states) {
+      if (remaining <= 0) break;
+      if (state.status === "Paid") continue;
+
+      const assessedLateFee =
+        payment.paymentType === "payroll"
+          ? state.lateFee
+          : Math.max(
+              state.lateFee,
+              calculateScheduleLateFee(state.principalAmount, state.dueDate, payment.paymentDate, dendaPercent)
+            );
+      const remainingLateFee = Math.max(0, assessedLateFee - state.paidLateFee);
+      const remainingInterest = Math.max(0, state.interestAmount - state.paidInterest);
+      const remainingPrincipal = Math.max(0, state.principalAmount - state.paidPrincipal);
+      const remainingDue = remainingLateFee + remainingInterest + remainingPrincipal;
+
+      if (remainingDue <= 0) {
+        state.lateFee = assessedLateFee;
+        state.status = "Paid";
+        continue;
+      }
+
+      const allocLateFee = Math.min(remaining, remainingLateFee);
+      const afterLateFee = remaining - allocLateFee;
+      const allocInterest = Math.min(afterLateFee, remainingInterest);
+      const afterInterest = afterLateFee - allocInterest;
+      const allocPrincipal = Math.min(afterInterest, remainingPrincipal);
+      const applied = allocLateFee + allocInterest + allocPrincipal;
+
+      if (applied <= 0) continue;
+
+      state.lateFee = assessedLateFee;
+      state.paidLateFee += allocLateFee;
+      state.paidInterest += allocInterest;
+      state.paidPrincipal += allocPrincipal;
+      state.paidAmount += applied;
+
+      const totalDue = state.principalAmount + state.interestAmount + state.lateFee;
+      if (totalDue - state.paidAmount <= tolerance) {
+        state.status = "Paid";
+      }
+
+      lateFeePaid += allocLateFee;
+      interestPaid += allocInterest;
+      principalPaid += allocPrincipal;
+      remaining -= applied;
+    }
+
+    paymentAllocations.set(payment.id, {
+      paymentId: payment.id,
+      lateFeePaid,
+      interestPaid,
+      principalPaid,
+      unallocated: remaining,
+    });
+  }
+
+  const totalAssessedLateFee = states.reduce((sum, s) => sum + s.lateFee, 0);
+  return { schedules: states, paymentAllocations, totalAssessedLateFee };
+}
+
+/**
+ * Calculates the maximum payable amount for a loan as of `asOfDate`,
+ * including base principal+interest plus any late fees assessed on past payments
+ * or accrued on currently unpaid overdue installments.
+ */
+export function calculateMaxPayableLoanAmount(
+  schedules: LoanAllocationScheduleInput[],
+  existingPayments: LoanAllocationPaymentInput[],
+  options: {
+    baseTotalAmount: number;
+    dendaPercent?: number;
+    asOfDate: string | Date;
+    tolerance?: number;
+  }
+): { maxPayableAmount: number; totalLateFee: number } {
+  const baseTotalAmount = Math.max(0, Number(options.baseTotalAmount) || 0);
+  const dendaPercent = Math.max(0, Number(options.dendaPercent) || 0);
+  if (schedules.length === 0) {
+    return { maxPayableAmount: baseTotalAmount, totalLateFee: 0 };
+  }
+
+  const { schedules: states } = simulateLoanPaymentAllocations(schedules, existingPayments, {
+    dendaPercent,
+    tolerance: options.tolerance,
+  });
+
+  let totalLateFee = 0;
+  for (const state of states) {
+    if (state.status === "Paid") {
+      totalLateFee += state.lateFee;
+    } else {
+      const accrued = calculateScheduleLateFee(
+        state.principalAmount,
+        state.dueDate,
+        options.asOfDate,
+        dendaPercent
+      );
+      totalLateFee += Math.max(state.lateFee, accrued);
+    }
+  }
+
+  return {
+    maxPayableAmount: baseTotalAmount + totalLateFee,
+    totalLateFee,
   };
 }
 
@@ -484,16 +731,20 @@ export function calculateEarlySettlementQuote(
     const principalAmount = Math.max(0, Math.round(Number(s.principalAmount) || 0));
     const interestAmount = Math.max(0, Math.round(Number(s.interestAmount) || 0));
     const paidAmount = Math.max(0, Math.round(Number(s.paidAmount) || 0));
+    const existingLateFee = Math.max(0, Math.round(Number(s.lateFee) || 0));
 
     let remainingPrincipal = 0;
     let remainingInterest = 0;
+    let paidLateFee = 0;
 
     if (s.status !== "Paid") {
-      ({ remainingPrincipal, remainingInterest } = calculateScheduleRemainingSplit(
-        principalAmount,
-        interestAmount,
-        paidAmount
-      ));
+      ({ remainingPrincipal, remainingInterest, paidLateFee } =
+        calculateScheduleRemainingWithLateFee(
+          principalAmount,
+          interestAmount,
+          paidAmount,
+          existingLateFee
+        ));
     }
 
     return {
@@ -501,6 +752,8 @@ export function calculateEarlySettlementQuote(
       principalAmount,
       interestAmount,
       paidAmount,
+      existingLateFee,
+      paidLateFee,
       remainingPrincipal,
       remainingInterest,
       isFullyPaid: s.status === "Paid" || (remainingPrincipal === 0 && remainingInterest === 0),
@@ -555,7 +808,11 @@ export function calculateEarlySettlementQuote(
         const settleDateObj = new Date(settlementDateStr);
         const diffMs = settleDateObj.getTime() - dueDateObj.getTime();
         const daysLate = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
-        lateFee = daysLate > 0 ? Math.round(r.remainingPrincipal * (dendaPercent / 100)) : 0;
+        const assessedLateFee = Math.max(
+          r.existingLateFee,
+          daysLate > 0 ? Math.round(r.remainingPrincipal * (dendaPercent / 100)) : 0
+        );
+        lateFee = Math.max(0, assessedLateFee - r.paidLateFee);
       } else if (unpaidIdx === currentIndex) {
         classification = "current";
         currentInstallmentNo = r.schedule.installmentNo;
@@ -580,7 +837,11 @@ export function calculateEarlySettlementQuote(
       const settleDateObj = new Date(settlementDateStr);
       const diffMs = settleDateObj.getTime() - dueDateObj.getTime();
       const daysLate = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
-      lateFee = daysLate > 0 ? Math.round(r.remainingPrincipal * (dendaPercent / 100)) : 0;
+      const assessedLateFee = Math.max(
+        r.existingLateFee,
+        daysLate > 0 ? Math.round(r.remainingPrincipal * (dendaPercent / 100)) : 0
+      );
+      lateFee = Math.max(0, assessedLateFee - r.paidLateFee);
     }
 
     const payablePrincipal = r.remainingPrincipal;
@@ -621,4 +882,112 @@ export function calculateEarlySettlementQuote(
     currentInstallmentNo,
     details,
   };
+}
+
+export interface UnjournaledLoanPaymentInput {
+  paymentId: string;
+  loanId: string;
+  memberId: string;
+  paymentAmount: number;
+  paymentDate: string;
+  loanPrincipal: number;
+  loanTenor: string | number | null;
+  loanInterestAmount?: number | null;
+  loanTotalAmount?: number | null;
+}
+
+export interface PaidScheduleMatchInput {
+  id: string;
+  loanId: string;
+  installmentNo: number;
+  principalAmount: number;
+  interestAmount: number;
+  paidAt: string | null;
+}
+
+/**
+ * Attributes interest paid per member for loan_payments that do not have an
+ * individual `reference_type = 'loan_payment'` journal entry (for example,
+ * payments settled via consolidated `loan_payroll_settlement` journals).
+ *
+ * Resolution order per payment:
+ * 1. Exact paid schedule match on (loanId, paidAt === paymentDate) using
+ *    interest-first split (`calculateScheduleRemainingSplit`).
+ * 2. Loan's stored interestAmount / totalAmount ratio when available.
+ * 3. Fallback to `calculateLoanInterest(principal, tenor, bungaRate)` ratio.
+ */
+export function attributeUnjournaledPaymentInterest(
+  payments: UnjournaledLoanPaymentInput[],
+  paidSchedules: PaidScheduleMatchInput[],
+  bungaRate: number
+): Record<string, number> {
+  const toYmd = (val: string | Date | null | undefined): string => {
+    if (!val) return "";
+    if (val instanceof Date) return val.toISOString().slice(0, 10);
+    return String(val).slice(0, 10);
+  };
+
+  const schedulesByKey = new Map<string, PaidScheduleMatchInput[]>();
+  for (const s of paidSchedules) {
+    const key = `${s.loanId}|${toYmd(s.paidAt)}`;
+    const list = schedulesByKey.get(key) ?? [];
+    list.push(s);
+    schedulesByKey.set(key, list);
+  }
+  for (const list of schedulesByKey.values()) {
+    list.sort((a, b) => a.installmentNo - b.installmentNo);
+  }
+
+  const consumedScheduleIds = new Set<string>();
+  const result: Record<string, number> = {};
+
+  for (const p of payments) {
+    const pAmt = Math.max(0, Math.round(Number(p.paymentAmount) || 0));
+    if (pAmt <= 0) continue;
+
+    const key = `${p.loanId}|${toYmd(p.paymentDate)}`;
+    const candidates = (schedulesByKey.get(key) ?? []).filter(
+      (s) => !consumedScheduleIds.has(s.id)
+    );
+
+    let matchedSchedule: PaidScheduleMatchInput | undefined = candidates.find(
+      (s) =>
+        Math.round(Number(s.principalAmount || 0)) + Math.round(Number(s.interestAmount || 0)) ===
+        pAmt
+    );
+    if (!matchedSchedule) {
+      matchedSchedule = candidates.find(
+        (s) =>
+          Math.round(Number(s.principalAmount || 0)) + Math.round(Number(s.interestAmount || 0)) >=
+          pAmt
+      );
+    }
+
+    let interestPaid = 0;
+    if (matchedSchedule) {
+      consumedScheduleIds.add(matchedSchedule.id);
+      const sp = Math.max(0, Math.round(Number(matchedSchedule.principalAmount) || 0));
+      const si = Math.max(0, Math.round(Number(matchedSchedule.interestAmount) || 0));
+      const alreadyPaidBefore = Math.max(0, sp + si - pAmt);
+      interestPaid = calculateScheduleRemainingSplit(sp, si, alreadyPaidBefore).remainingInterest;
+    } else {
+      const storedTotal = Number(p.loanTotalAmount || 0);
+      const storedInterest = p.loanInterestAmount != null ? Number(p.loanInterestAmount) : null;
+      if (storedTotal > 0 && storedInterest != null && storedInterest >= 0) {
+        interestPaid = Math.round(pAmt * (storedInterest / storedTotal));
+      } else {
+        const { interestAmount, totalAmount } = calculateLoanInterest(
+          Number(p.loanPrincipal || 0),
+          p.loanTenor ?? 0,
+          bungaRate
+        );
+        interestPaid = totalAmount > 0 ? Math.round(pAmt * (interestAmount / totalAmount)) : 0;
+      }
+    }
+
+    const mId = p.memberId || "";
+    result[mId] = (result[mId] || 0) + interestPaid;
+  }
+
+  return result;
 }

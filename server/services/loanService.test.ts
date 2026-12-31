@@ -671,9 +671,9 @@ describe("loanService", () => {
     const loan = await db.query("SELECT * FROM loans WHERE id = ?").get(loanId);
     const totalAmount = await resolveLoanTotalAmount(db, loan as never);
 
-    // Try to pay (totalAmount - 100) twice concurrently.
-    // The first should succeed, the second should fail because remaining balance is 100.
-    const paymentAmount = totalAmount - 100;
+    // Try to pay (totalAmount - 500) twice concurrently (leaving > 100 tolerance so loan stays Disetujui).
+    // The first should succeed, the second should fail due to overpayment.
+    const paymentAmount = totalAmount - 500;
 
     const promises = [
       recordLoanPayment(db, loanId, { amount: paymentAmount, method: "Transfer" }),
@@ -862,6 +862,349 @@ describe("loanService", () => {
       await expect(updateLoanStatus(db, loanId, "Disetujui")).rejects.toThrow("Pinjaman tidak ditemukan");
     } finally {
       await cleanupTestLoan(loanId, memberId);
+    }
+  });
+
+  test("late installment payment allows late fee above base totalAmount, books 42102 journal, and reaches Lunas (#414)", async () => {
+    const origDenda = (await db
+      .query("SELECT value FROM settings WHERE key = 'denda'")
+      .get()) as { value: string } | null;
+    await db.run(
+      "INSERT INTO settings (key, value) VALUES ('denda', '5') ON CONFLICT (key) DO UPDATE SET value = '5'"
+    );
+
+    const memberId = crypto.randomUUID();
+    const loanId = crypto.randomUUID();
+    const loanName = `Late Fee Payoff ${memberId}`;
+
+    await db.run(
+      `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [memberId, loanName, "Anggota", "Aktif", "01 Jan 2026", 100000, 0, 0, 100000]
+    );
+    await db.run(
+      `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt, approvedAt, totalAmount, interestAmount, totalInstallments, scheduleGenerated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        loanId,
+        memberId,
+        loanName,
+        1_000_000,
+        2,
+        "Test Late Fee",
+        "Disetujui",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z",
+        1_100_000,
+        100_000,
+        2,
+        true,
+      ]
+    );
+
+    await db.run(
+      `INSERT INTO loan_schedules (id, loanId, installmentNo, dueDate, principalAmount, interestAmount, paidAmount, lateFee, status)
+       VALUES (?, ?, 1, '2026-01-10', 500000, 50000, 0, 0, 'Pending'),
+              (?, ?, 2, '2026-02-10', 500000, 50000, 0, 0, 'Pending')`,
+      [crypto.randomUUID(), loanId, crypto.randomUUID(), loanId]
+    );
+
+    try {
+      // Pay installment 1 late (10 days overdue): 500,000 principal + 50,000 interest + 25,000 late fee (5% of 500,000)
+      const { id: pay1Id } = await recordLoanPayment(db, loanId, {
+        amount: 575_000,
+        method: "Transfer",
+        paymentDate: "2026-01-20",
+      });
+
+      const sched1 = await db
+        .query("SELECT paidAmount, lateFee, status FROM loan_schedules WHERE loanId = ? AND installmentNo = 1")
+        .get<{ paidAmount: number; lateFee: number; status: string }>(loanId);
+      expect(Number(sched1?.paidAmount)).toBe(575_000);
+      expect(Number(sched1?.lateFee)).toBe(25_000);
+      expect(sched1?.status).toBe("Paid");
+
+      // Verify journal splits into 11102 (Dr 575k), 11201 (Cr 500k), 41101 (Cr 50k), and 42102 (Cr 25k)
+      const pay1Lines = await db
+        .query(
+          `SELECT a.code, jl.debit, jl.credit
+           FROM journal_lines jl
+           JOIN journal_entries je ON je.id = jl.journal_entry_id
+           JOIN accounts a ON a.id = jl.account_id
+           WHERE je.reference_type = 'loan_payment' AND je.reference_id = ?`
+        )
+        .all<{ code: string; debit: number; credit: number }>(pay1Id);
+      const lineByCode = new Map(pay1Lines.map((l) => [l.code, { debit: Number(l.debit), credit: Number(l.credit) }]));
+      expect(lineByCode.get("11102")?.debit).toBe(575_000);
+      expect(lineByCode.get("11201")?.credit).toBe(500_000);
+      expect(lineByCode.get("41101")?.credit).toBe(50_000);
+      expect(lineByCode.get("42102")?.credit).toBe(25_000);
+
+      // Overpayment beyond totalAmount + assessed lateFee (550,001 > remaining 550,000) is still rejected
+      await expect(
+        recordLoanPayment(db, loanId, {
+          amount: 550_001,
+          method: "Transfer",
+          paymentDate: "2026-02-10",
+        })
+      ).rejects.toMatchObject({ message: "Total pembayaran melebihi jumlah pinjaman" });
+
+      // Pay installment 2 on time (550,000) -> loan must reach Lunas even though total paid is 1,125,000 > 1,100,000
+      await recordLoanPayment(db, loanId, {
+        amount: 550_000,
+        method: "Transfer",
+        paymentDate: "2026-02-10",
+      });
+
+      const finalLoan = await db
+        .query("SELECT status, paidInstallments FROM loans WHERE id = ?")
+        .get<{ status: string; paidInstallments: number }>(loanId);
+      expect(finalLoan?.status).toBe("Lunas");
+      expect(Number(finalLoan?.paidInstallments)).toBe(2);
+    } finally {
+      if (origDenda) {
+        await db.run("UPDATE settings SET value = ? WHERE key = 'denda'", [origDenda.value]);
+      } else {
+        await db.run("DELETE FROM settings WHERE key = 'denda'");
+      }
+      await cleanupTestLoan(loanId, memberId);
+    }
+  });
+
+  test("updateLoanPayment reverses old journal and books new balanced journal (#413)", async () => {
+    const memberId = crypto.randomUUID();
+    const loanId = crypto.randomUUID();
+    const loanName = `Journal Edit ${memberId}`;
+
+    await db.run(
+      `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [memberId, loanName, "Anggota", "Aktif", "01 Jan 2026", 100000, 0, 0, 100000]
+    );
+    await db.run(
+      `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt, totalAmount, interestAmount, approvedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        loanId,
+        memberId,
+        loanName,
+        1_000_000,
+        10,
+        "Test Journal Edit",
+        "Disetujui",
+        "2026-01-15T00:00:00.000Z",
+        1_100_000,
+        100_000,
+        "2026-01-15T00:00:00.000Z",
+      ]
+    );
+
+    try {
+      const { id: paymentId } = await recordLoanPayment(db, loanId, {
+        amount: 110_000,
+        method: "Transfer",
+        paymentDate: "2026-02-01",
+      });
+
+      // First edit: change amount & method (Transfer -> Cash)
+      await updateLoanPayment(db, loanId, paymentId, {
+        amount: 220_000,
+        method: "Cash",
+        paymentDate: "2026-02-05",
+      });
+
+      // Second edit: verify repeated edit does not double-reverse older journals
+      await updateLoanPayment(db, loanId, paymentId, {
+        amount: 165_000,
+        method: "Cash",
+        paymentDate: "2026-02-06",
+      });
+
+      const paymentEntries = await db
+        .query("SELECT id FROM journal_entries WHERE reference_type = 'loan_payment' AND reference_id = ?")
+        .all<{ id: string }>(paymentId);
+      expect(paymentEntries.length).toBe(3);
+
+      const entryIds = paymentEntries.map((e) => e.id);
+      const placeholders = entryIds.map(() => "?").join(",");
+      const reversals = await db
+        .query(`SELECT id, reference_id FROM journal_entries WHERE reference_type = 'reversal_of' AND reference_id IN (${placeholders})`)
+        .all<{ id: string; reference_id: string }>(...entryIds);
+      expect(reversals.length).toBe(2);
+
+      // Net ledger effect across all journals + reversals for this payment must equal final payment (165,000 Cash)
+      const allIds = [...entryIds, ...reversals.map((r) => r.id)];
+      const allPlaceholders = allIds.map(() => "?").join(",");
+      const netByAccount = await db
+        .query(
+          `SELECT a.code, SUM(jl.debit) - SUM(jl.credit) as net
+           FROM journal_lines jl
+           JOIN accounts a ON a.id = jl.account_id
+           WHERE jl.journal_entry_id IN (${allPlaceholders})
+           GROUP BY a.code`
+        )
+        .all<{ code: string; net: number }>(...allIds);
+
+      const netMap = new Map(netByAccount.map((r) => [r.code, Number(r.net)]));
+      expect(netMap.get("11101")).toBe(165_000); // Cash debit
+      expect(netMap.get("11102") ?? 0).toBe(0); // Bank net zero after reversal
+      expect((netMap.get("11201") ?? 0) + (netMap.get("41101") ?? 0)).toBe(-165_000);
+    } finally {
+      await cleanupTestLoan(loanId, memberId);
+    }
+  });
+
+  test("deleteLoanPayment creates reversing journal entry with zero net balance (#413)", async () => {
+    const memberId = crypto.randomUUID();
+    const loanId = crypto.randomUUID();
+    const loanName = `Journal Delete ${memberId}`;
+
+    await db.run(
+      `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [memberId, loanName, "Anggota", "Aktif", "01 Jan 2026", 100000, 0, 0, 100000]
+    );
+    await db.run(
+      `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt, totalAmount, interestAmount, approvedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        loanId,
+        memberId,
+        loanName,
+        1_000_000,
+        10,
+        "Test Journal Delete",
+        "Disetujui",
+        "2026-01-15T00:00:00.000Z",
+        1_000_000,
+        0,
+        "2026-01-15T00:00:00.000Z",
+      ]
+    );
+
+    try {
+      const { id: paymentId } = await recordLoanPayment(db, loanId, {
+        amount: 200_000,
+        method: "Transfer",
+        paymentDate: "2026-02-10",
+      });
+
+      await deleteLoanPayment(db, loanId, paymentId);
+
+      const paymentEntry = await db
+        .query("SELECT id FROM journal_entries WHERE reference_type = 'loan_payment' AND reference_id = ?")
+        .get<{ id: string }>(paymentId);
+      expect(paymentEntry).not.toBeNull();
+
+      const reversalEntry = await db
+        .query("SELECT id, description FROM journal_entries WHERE reference_type = 'reversal_of' AND reference_id = ?")
+        .get<{ id: string; description: string }>(paymentEntry!.id);
+      expect(reversalEntry).not.toBeNull();
+      expect(reversalEntry!.description).toContain("[KOREKSI]");
+
+      const netByAccount = await db
+        .query(
+          `SELECT a.code, SUM(jl.debit) - SUM(jl.credit) as net
+           FROM journal_lines jl
+           JOIN accounts a ON a.id = jl.account_id
+           WHERE jl.journal_entry_id IN (?, ?)
+           GROUP BY a.code`
+        )
+        .all<{ code: string; net: number }>(paymentEntry!.id, reversalEntry!.id);
+
+      for (const row of netByAccount) {
+        expect(Number(row.net)).toBe(0);
+      }
+    } finally {
+      await cleanupTestLoan(loanId, memberId);
+    }
+  });
+
+  test("recordLoanPayment rejects non-active, soft-deleted, and early-settled loans (#413)", async () => {
+    const memberId = crypto.randomUUID();
+    const loanName = `NonActive Pay ${memberId}`;
+    const createdLoanIds: string[] = [];
+
+    await db.run(
+      `INSERT INTO members (id, name, role, status, joinDate, simpananPokok, simpananWajib, simpananSukarela, totalSavings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [memberId, loanName, "Anggota", "Aktif", "01 Jan 2026", 100000, 0, 0, 100000]
+    );
+
+    const makeLoan = async (opts: {
+      status: string;
+      deletedAt?: string | null;
+      earlySettledAt?: string | null;
+    }) => {
+      const id = crypto.randomUUID();
+      createdLoanIds.push(id);
+      await db.run(
+        `INSERT INTO loans (id, memberId, name, amount, tenor, purpose, status, createdAt, totalAmount, interestAmount, deletedAt, earlySettledAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          memberId,
+          loanName,
+          1_000_000,
+          10,
+          "Test Guard",
+          opts.status,
+          "2026-01-15T00:00:00.000Z",
+          1_000_000,
+          0,
+          opts.deletedAt ?? null,
+          opts.earlySettledAt ?? null,
+        ]
+      );
+      return id;
+    };
+
+    try {
+      const pendingId = await makeLoan({ status: "Menunggu" });
+      const rejectedId = await makeLoan({ status: "Ditolak" });
+      const paidOffId = await makeLoan({ status: "Lunas" });
+      const deletedId = await makeLoan({ status: "Disetujui", deletedAt: "2026-02-01T00:00:00.000Z" });
+      const settledId = await makeLoan({ status: "Disetujui", earlySettledAt: "2026-02-01T00:00:00.000Z" });
+      const macetId = await makeLoan({ status: "Macet" });
+
+      await expect(
+        recordLoanPayment(db, pendingId, { amount: 100_000, method: "Cash" })
+      ).rejects.toMatchObject({ status: 400 });
+
+      await expect(
+        recordLoanPayment(db, rejectedId, { amount: 100_000, method: "Cash" })
+      ).rejects.toMatchObject({ status: 400 });
+
+      await expect(
+        recordLoanPayment(db, paidOffId, { amount: 100_000, method: "Cash" })
+      ).rejects.toMatchObject({ status: 400 });
+
+      await expect(
+        recordLoanPayment(db, deletedId, { amount: 100_000, method: "Cash" })
+      ).rejects.toMatchObject({ status: 404 });
+
+      await expect(
+        recordLoanPayment(db, settledId, { amount: 100_000, method: "Cash" })
+      ).rejects.toMatchObject({ status: 400 });
+
+      // Macet loans must still accept payments
+      const macetPayment = await recordLoanPayment(db, macetId, { amount: 100_000, method: "Cash" });
+      expect(macetPayment.id).toBeTruthy();
+    } finally {
+      for (const id of createdLoanIds) {
+        await db.run(
+          "DELETE FROM journal_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE reference_id = ? OR reference_id IN (SELECT id FROM loan_payments WHERE loanId = ?) OR description LIKE ?)",
+          [id, id, `%${memberId}%`]
+        );
+        await db.run(
+          "DELETE FROM journal_entries WHERE reference_id = ? OR reference_id IN (SELECT id FROM loan_payments WHERE loanId = ?) OR description LIKE ?",
+          [id, id, `%${memberId}%`]
+        );
+        await db.run("DELETE FROM loan_payments WHERE loanId = ?", [id]);
+        await db.run("DELETE FROM loan_schedules WHERE loanId = ?", [id]);
+        await db.run("DELETE FROM loans WHERE id = ?", [id]);
+      }
+      await db.run("DELETE FROM members WHERE id = ?", [memberId]);
     }
   });
 });

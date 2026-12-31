@@ -8,7 +8,12 @@ import {
   calculateEwaFeeFromTiers,
   calculateEwaWithdrawalLimit,
   calculateEarlySettlementQuote,
+  attributeUnjournaledPaymentInterest,
+  calculateMaxPayableLoanAmount,
+  calculateScheduleLateFee,
   calculateScheduleRemainingSplit,
+  calculateScheduleRemainingWithLateFee,
+  simulateLoanPaymentAllocations,
   type ShuConfigPercentages,
   type MemberShuParticipation,
   type EwaFeeTierItem,
@@ -427,6 +432,318 @@ describe("Pure Calculation Logic (Database-Independent)", () => {
         remainingPrincipal: 0,
         remainingInterest: 0,
         remainingTotal: 0,
+      });
+    });
+  });
+
+  describe("SHU Unjournaled / Payroll Loan Interest Attribution (#415)", () => {
+    test("attributes exact schedule interest for payroll-settled payments (full and partial)", () => {
+      const payments = [
+        {
+          paymentId: "pay-1",
+          loanId: "loan-1",
+          memberId: "m-1",
+          paymentAmount: 550_000,
+          paymentDate: "2026-03-31",
+          loanPrincipal: 5_000_000,
+          loanTenor: 10,
+        },
+        {
+          paymentId: "pay-2",
+          loanId: "loan-2",
+          memberId: "m-2",
+          paymentAmount: 549_999, // Rp 1 already paid before payroll settlement
+          paymentDate: "2026-03-31",
+          loanPrincipal: 5_000_000,
+          loanTenor: 10,
+        },
+        {
+          paymentId: "pay-3",
+          loanId: "loan-3",
+          memberId: "m-3",
+          paymentAmount: 430_000, // 100k already paid before payroll (covered 30k interest + 70k principal)
+          paymentDate: "2026-03-31",
+          loanPrincipal: 3_000_000,
+          loanTenor: 6,
+        },
+      ];
+
+      const paidSchedules = [
+        {
+          id: "s-1",
+          loanId: "loan-1",
+          installmentNo: 1,
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+          paidAt: "2026-03-31",
+        },
+        {
+          id: "s-2",
+          loanId: "loan-2",
+          installmentNo: 1,
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+          paidAt: "2026-03-31",
+        },
+        {
+          id: "s-3",
+          loanId: "loan-3",
+          installmentNo: 1,
+          principalAmount: 500_000,
+          interestAmount: 30_000,
+          paidAt: "2026-03-31",
+        },
+      ];
+
+      expect(attributeUnjournaledPaymentInterest(payments, paidSchedules, 18)).toEqual({
+        "m-1": 50_000,
+        "m-2": 49_999,
+        "m-3": 0,
+      });
+    });
+
+    test("falls back to stored loan interest ratio or bungaPinjaman setting when no schedule matches", () => {
+      const payments = [
+        {
+          paymentId: "pay-stored",
+          loanId: "loan-stored",
+          memberId: "m-stored",
+          paymentAmount: 110_000,
+          paymentDate: "2026-04-15",
+          loanPrincipal: 1_000_000,
+          loanTenor: 10,
+          loanInterestAmount: 100_000,
+          loanTotalAmount: 1_100_000,
+        },
+        {
+          paymentId: "pay-fallback",
+          loanId: "loan-fallback",
+          memberId: "m-fallback",
+          paymentAmount: 2_040_000,
+          paymentDate: "2026-04-15",
+          loanPrincipal: 2_000_000,
+          loanTenor: 1,
+          loanInterestAmount: null,
+          loanTotalAmount: null,
+        },
+      ];
+
+      expect(attributeUnjournaledPaymentInterest(payments, [], 24)).toEqual({
+        "m-stored": 10_000,
+        "m-fallback": 40_000,
+      });
+    });
+  });
+
+  describe("Unified Late Fee & Waterfall Allocation (#414)", () => {
+    test("calculateScheduleLateFee charges percentage of principal only when overdue", () => {
+      expect(calculateScheduleLateFee(1_000_000, "2026-02-10", "2026-02-10", 5)).toBe(0);
+      expect(calculateScheduleLateFee(1_000_000, "2026-02-10", "2026-02-05", 5)).toBe(0);
+      expect(calculateScheduleLateFee(1_000_000, "2026-02-10", "2026-02-15", 5)).toBe(50_000);
+      expect(calculateScheduleLateFee(1_000_000, "2026-02-10", "2026-02-15", 0)).toBe(0);
+    });
+
+    test("calculateScheduleRemainingWithLateFee applies strict denda -> bunga -> pokok waterfall", () => {
+      // Partial payment of 30,000 covers 25,000 late fee + 5,000 interest, 0 principal
+      expect(calculateScheduleRemainingWithLateFee(500_000, 50_000, 30_000, 25_000)).toEqual({
+        remainingLateFee: 0,
+        remainingInterest: 45_000,
+        remainingPrincipal: 500_000,
+        remainingTotal: 545_000,
+        paidLateFee: 25_000,
+        paidInterest: 5_000,
+        paidPrincipal: 0,
+      });
+
+      // Partial payment of 100,000 covers 25,000 late fee + 50,000 interest + 25,000 principal
+      expect(calculateScheduleRemainingWithLateFee(500_000, 50_000, 100_000, 25_000)).toEqual({
+        remainingLateFee: 0,
+        remainingInterest: 0,
+        remainingPrincipal: 475_000,
+        remainingTotal: 475_000,
+        paidLateFee: 25_000,
+        paidInterest: 50_000,
+        paidPrincipal: 25_000,
+      });
+    });
+
+    test("simulateLoanPaymentAllocations handles late installment through full payoff consistently", () => {
+      const schedules = [
+        {
+          id: "s-1",
+          installmentNo: 1,
+          dueDate: "2026-01-10",
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+        },
+        {
+          id: "s-2",
+          installmentNo: 2,
+          dueDate: "2026-02-10",
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+        },
+      ];
+
+      // Payment 1: partial late payment on installment 1 (5% of 500,000 = 25,000 late fee)
+      // Payment 2: finishes installment 1 (remaining 475,000 principal)
+      // Payment 3: pays installment 2 on time (550,000)
+      const payments = [
+        { id: "p-1", amount: 100_000, paymentDate: "2026-01-20" },
+        { id: "p-2", amount: 475_000, paymentDate: "2026-01-25" },
+        { id: "p-3", amount: 550_000, paymentDate: "2026-02-10" },
+      ];
+
+      const sim = simulateLoanPaymentAllocations(schedules, payments, {
+        dendaPercent: 5,
+        tolerance: 100,
+      });
+
+      expect(sim.totalAssessedLateFee).toBe(25_000);
+      expect(sim.schedules[0].status).toBe("Paid");
+      expect(sim.schedules[0].lateFee).toBe(25_000);
+      expect(sim.schedules[0].paidAmount).toBe(575_000);
+      expect(sim.schedules[1].status).toBe("Paid");
+      expect(sim.schedules[1].lateFee).toBe(0);
+      expect(sim.schedules[1].paidAmount).toBe(550_000);
+
+      // Journal breakdowns match waterfall strictly
+      expect(sim.paymentAllocations.get("p-1")).toEqual({
+        paymentId: "p-1",
+        lateFeePaid: 25_000,
+        interestPaid: 50_000,
+        principalPaid: 25_000,
+        unallocated: 0,
+      });
+      expect(sim.paymentAllocations.get("p-2")).toEqual({
+        paymentId: "p-2",
+        lateFeePaid: 0,
+        interestPaid: 0,
+        principalPaid: 475_000,
+        unallocated: 0,
+      });
+      expect(sim.paymentAllocations.get("p-3")).toEqual({
+        paymentId: "p-3",
+        lateFeePaid: 0,
+        interestPaid: 50_000,
+        principalPaid: 500_000,
+        unallocated: 0,
+      });
+    });
+
+    test("calculateMaxPayableLoanAmount includes overdue and already-assessed late fees", () => {
+      const schedules = [
+        {
+          id: "s-1",
+          installmentNo: 1,
+          dueDate: "2026-01-10",
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+        },
+        {
+          id: "s-2",
+          installmentNo: 2,
+          dueDate: "2026-02-10",
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+        },
+      ];
+
+      // Before any due date: cap equals baseTotalAmount (1,100,000)
+      expect(
+        calculateMaxPayableLoanAmount(schedules, [], {
+          baseTotalAmount: 1_100_000,
+          dendaPercent: 5,
+          asOfDate: "2026-01-05",
+        })
+      ).toEqual({ maxPayableAmount: 1_100_000, totalLateFee: 0 });
+
+      // After installment 1 is overdue: cap includes 25,000 late fee
+      expect(
+        calculateMaxPayableLoanAmount(schedules, [], {
+          baseTotalAmount: 1_100_000,
+          dendaPercent: 5,
+          asOfDate: "2026-01-20",
+        })
+      ).toEqual({ maxPayableAmount: 1_125_000, totalLateFee: 25_000 });
+
+      // After installment 1 is paid late (575,000), paying installment 2 on time still allows total 1,125,000
+      expect(
+        calculateMaxPayableLoanAmount(
+          schedules,
+          [{ id: "p-1", amount: 575_000, paymentDate: "2026-01-20" }],
+          {
+            baseTotalAmount: 1_100_000,
+            dendaPercent: 5,
+            asOfDate: "2026-02-10",
+          }
+        )
+      ).toEqual({ maxPayableAmount: 1_125_000, totalLateFee: 25_000 });
+    });
+
+    test("calculateEarlySettlementQuote does not double-charge late fee already paid in partial payment", () => {
+      const schedules = [
+        {
+          id: "s-1",
+          installmentNo: 1,
+          dueDate: "2026-11-10",
+          principalAmount: 1_000_000,
+          interestAmount: 100_000,
+          lateFee: 5_000,
+          paidAmount: 55_000, // Paid 5,000 late fee + 50,000 interest
+          status: "Late",
+        },
+        {
+          id: "s-2",
+          installmentNo: 2,
+          dueDate: "2026-12-10",
+          principalAmount: 1_000_000,
+          interestAmount: 100_000,
+          lateFee: 0,
+          paidAmount: 0,
+          status: "Pending",
+        },
+      ];
+
+      const quote = calculateEarlySettlementQuote(schedules, "2026-11-20", {
+        penaltyPercent: 0,
+        dendaPercent: 0.5,
+      });
+
+      expect(quote.lateFeeAmount).toBe(0);
+      expect(quote.payableInterest).toBe(150_000); // 50,000 remaining on s-1 + 100,000 current s-2
+      expect(quote.remainingPrincipal).toBe(2_000_000);
+      expect(quote.totalPayoffAmount).toBe(2_150_000);
+    });
+
+    test("simulateLoanPaymentAllocations does not retroactively assess late fee on payroll payments", () => {
+      const schedules = [
+        {
+          id: "s-1",
+          installmentNo: 1,
+          dueDate: "2039-11-25",
+          principalAmount: 500_000,
+          interestAmount: 50_000,
+        },
+      ];
+      const payments = [
+        { id: "p-payroll", amount: 550_000, paymentDate: "2039-11-30", paymentType: "payroll" },
+      ];
+
+      const sim = simulateLoanPaymentAllocations(schedules, payments, {
+        dendaPercent: 0.5,
+        tolerance: 100,
+      });
+
+      expect(sim.totalAssessedLateFee).toBe(0);
+      expect(sim.schedules[0].status).toBe("Paid");
+      expect(sim.schedules[0].lateFee).toBe(0);
+      expect(sim.paymentAllocations.get("p-payroll")).toEqual({
+        paymentId: "p-payroll",
+        lateFeePaid: 0,
+        interestPaid: 50_000,
+        principalPaid: 500_000,
+        unallocated: 0,
       });
     });
   });
