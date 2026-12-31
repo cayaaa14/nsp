@@ -2,7 +2,7 @@ import type { Db } from "../../db";
 import type { LoanRow, LoanScheduleRow, LoanPaymentRow } from "../../db/entities";
 import { resolveCalendarDateIso } from "../../lib/dates";
 import { ServiceError } from "../errors";
-import { recordAutoJournal } from "../accountingService";
+import { recordAutoJournal, reverseJournalEntry } from "../accountingService";
 import {
   calculateMaxPayableLoanAmount,
   calculateScheduleRemainingWithLateFee,
@@ -11,6 +11,19 @@ import {
   type PaymentAllocationBreakdown,
 } from "../../lib/calculations";
 import { resolveLoanTotalAmount } from "./loanHelpers";
+import {
+  assertLoanCanAcceptPayment,
+  calculatePaymentPrincipalInterestSplit,
+  PAYABLE_LOAN_STATUSES,
+  type SchedulePaidSnapshot,
+} from "./loanPaymentGuards";
+
+export {
+  assertLoanCanAcceptPayment,
+  calculatePaymentPrincipalInterestSplit,
+  PAYABLE_LOAN_STATUSES,
+  type SchedulePaidSnapshot,
+};
 
 export type RecordPaymentInput = {
   amount: number;
@@ -42,6 +55,33 @@ async function getDendaPercent(database: Db): Promise<number> {
   return parseFloat(dendaSetting?.value || "0") || 0;
 }
 
+export async function reverseLoanPaymentJournals(
+  database: Db,
+  paymentId: string
+): Promise<string[]> {
+  const activeEntries = await database
+    .query(
+      `SELECT je.id
+       FROM journal_entries je
+       WHERE je.reference_type = 'loan_payment'
+         AND je.reference_id = ?
+         AND NOT EXISTS (
+           SELECT 1
+           FROM journal_entries r
+           WHERE r.reference_type = 'reversal_of'
+             AND r.reference_id = je.id::text
+         )`
+    )
+    .all<{ id: string }>(paymentId);
+
+  const reversalIds: string[] = [];
+  for (const entry of activeEntries) {
+    const reversalId = await reverseJournalEntry(database, entry.id, null);
+    reversalIds.push(reversalId);
+  }
+  return reversalIds;
+}
+
 /**
  * Reset schedule allocations and re-apply all payments in chronological order.
  * Uses the unified waterfall allocation engine (denda -> bunga -> pokok) so
@@ -49,7 +89,8 @@ async function getDendaPercent(database: Db): Promise<number> {
  */
 export async function rebuildLoanPaymentAllocations(
   database: Db,
-  loanId: string
+  loanId: string,
+  excludePaymentId?: string
 ): Promise<Map<string, PaymentAllocationBreakdown>> {
   const loan = await database.query("SELECT * FROM loans WHERE id = ?").get<LoanRow>(loanId);
   if (!loan) {
@@ -77,13 +118,17 @@ export async function rebuildLoanPaymentAllocations(
     )
     .all<LoanScheduleRow>(loanId);
 
-  const payments = await database
+  const allPayments = await database
     .query(
       `SELECT id, loanId, amount, paymentDate, method, paymentType FROM loan_payments
        WHERE loanId = ?
        ORDER BY paymentDate ASC, id ASC`
     )
     .all<PaymentRow>(loanId);
+
+  const payments = excludePaymentId
+    ? allPayments.filter((p) => p.id !== excludePaymentId)
+    : allPayments;
 
   const totalAmount = await resolveLoanTotalAmount(database, loan);
   const dendaPercent = await getDendaPercent(database);
@@ -167,11 +212,9 @@ export async function recordLoanPayment(
       SELECT l.*, COALESCE(m.name, l.name) as borrower_name 
       FROM loans l
       LEFT JOIN members m ON l.memberId = m.id
-      WHERE l.id = ? FOR UPDATE OF l
+      WHERE l.id = ? AND l.deletedAt IS NULL FOR UPDATE OF l
     `).get(loanId) as (LoanRow & { borrower_name: string }) | null;
-    if (!loan) {
-      throw new ServiceError("Loan not found", 404);
-    }
+    assertLoanCanAcceptPayment(loan);
 
     const baseTotalAmount = await resolveLoanTotalAmount(database, loan);
     const existingSchedules = await database
@@ -272,7 +315,12 @@ export async function updateLoanPayment(
   let after: PaymentRow | null = null;
 
   await database.transaction(async () => {
-    const loan = await database.query("SELECT * FROM loans WHERE id = ? FOR UPDATE").get<LoanRow>(loanId);
+    const loan = await database.query(`
+      SELECT l.*, COALESCE(m.name, l.name) as borrower_name
+      FROM loans l
+      LEFT JOIN members m ON l.memberId = m.id
+      WHERE l.id = ? AND l.deletedAt IS NULL FOR UPDATE OF l
+    `).get(loanId) as (LoanRow & { borrower_name: string }) | null;
     if (!loan) {
       throw new ServiceError("Loan not found", 404);
     }
@@ -335,12 +383,52 @@ export async function updateLoanPayment(
       throw new ServiceError("Total pembayaran melebihi jumlah pinjaman", 400);
     }
 
+    // Reverse previous unreversed journal entry before booking updated journal
+    await reverseLoanPaymentJournals(database, paymentId);
+
     await database.run(
       `UPDATE loan_payments SET amount = ?, paymentDate = ?, method = ? WHERE id = ? AND loanId = ?`,
       [nextAmount, nextPaymentDate, nextMethod, paymentId, loanId]
     );
 
-    await rebuildLoanPaymentAllocations(database, loanId);
+    const paymentAllocations = await rebuildLoanPaymentAllocations(database, loanId);
+
+    const kasCode = nextMethod === 'Cash' ? '11101' : '11102';
+    let principalPaid = 0;
+    let interestPaid = 0;
+    let lateFeePaid = 0;
+
+    const breakdown = paymentAllocations.get(paymentId);
+    if (existingSchedules.length > 0 && breakdown) {
+      lateFeePaid = breakdown.lateFeePaid;
+      interestPaid = breakdown.interestPaid;
+      principalPaid = breakdown.principalPaid + breakdown.unallocated;
+    } else {
+      const principalRatio = baseTotalAmount > 0 ? Number(loan.amount) / baseTotalAmount : 1;
+      principalPaid = Math.round(nextAmount * principalRatio);
+      interestPaid = nextAmount - principalPaid;
+    }
+
+    const journalLines: Array<{ account_code: string; debit?: number; credit?: number }> = [
+      { account_code: kasCode, debit: nextAmount },
+    ];
+    if (principalPaid > 0) {
+      journalLines.push({ account_code: '11201', credit: principalPaid });
+    }
+    if (interestPaid > 0) {
+      journalLines.push({ account_code: '41101', credit: interestPaid });
+    }
+    if (lateFeePaid > 0) {
+      journalLines.push({ account_code: '42102', credit: lateFeePaid });
+    }
+
+    await recordAutoJournal({
+      transaction_date: nextPaymentDate,
+      description: `Pembayaran Cicilan Pinjaman — ${loan.borrower_name}`,
+      reference_type: 'loan_payment',
+      reference_id: paymentId,
+      lines: journalLines,
+    });
 
     after = await database
       .query("SELECT id, loanId, amount, paymentDate, method FROM loan_payments WHERE id = ?")
@@ -361,7 +449,9 @@ export async function deleteLoanPayment(
   let before: PaymentRow | null = null;
 
   await database.transaction(async () => {
-    const loan = await database.query("SELECT * FROM loans WHERE id = ? FOR UPDATE").get<LoanRow>(loanId);
+    const loan = await database
+      .query("SELECT * FROM loans WHERE id = ? AND deletedAt IS NULL FOR UPDATE")
+      .get<LoanRow>(loanId);
     if (!loan) {
       throw new ServiceError("Loan not found", 404);
     }
@@ -377,6 +467,9 @@ export async function deleteLoanPayment(
       throw new ServiceError("Pembayaran tidak ditemukan", 404);
     }
     before = existing;
+
+    // Reverse unreversed journal entry atomically within the same transaction
+    await reverseLoanPaymentJournals(database, paymentId);
 
     await database.run(`DELETE FROM loan_payments WHERE id = ? AND loanId = ?`, [paymentId, loanId]);
     await rebuildLoanPaymentAllocations(database, loanId);

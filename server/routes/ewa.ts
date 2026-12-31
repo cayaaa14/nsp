@@ -364,7 +364,7 @@ ewa.post('/payroll/settle', requirePermission('approve:loans'), async (c) => {
       data: result,
     });
   } catch (err: unknown) {
-    return c.json({ success: false, message: getErrorMessage(err, 'Gagal memproses pelunasan payroll') }, 400);
+    return c.json({ success: false, message: getErrorMessage(err, 'Gagal memproses pelunasan payroll') }, getErrorStatus(err));
   }
 });
 

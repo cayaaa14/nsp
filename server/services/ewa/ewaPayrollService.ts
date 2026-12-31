@@ -93,80 +93,117 @@ export async function getPayrollRecap(
 export async function settlePayroll(
   db: Db,
   periodMonth: string,
-  adminId?: string,
+  _adminId?: string,
   targetAccountId?: string,
   transactionDate?: string
 ): Promise<{ settledCount: number; totalSettledAmount: number }> {
-  const recap = await getPayrollRecap(db, periodMonth);
-  if (recap.totalEmployees === 0) {
-    throw new ServiceError(`Tidak ada potongan EWA untuk periode ${periodMonth}`, 400);
-  }
+  return await db.transaction(async () => {
+    const periodMidDate = `${periodMonth}-15`;
 
-  // Find target cash/bank account for receiving payroll payment from parent company
-  let bankAccountId = targetAccountId;
-  if (!bankAccountId) {
-    const bankAcc = await db.query("SELECT id FROM accounts WHERE code = '11102' LIMIT 1").get<{ id: string }>();
-    bankAccountId = bankAcc?.id;
-  }
-  const payrollReceivableAcc = await db
-    .query("SELECT id FROM accounts WHERE code = '11301' LIMIT 1")
-    .get<{ id: string }>();
+    // Lock only unsettled (transferred / DISBURSED) requests for this period
+    const unsettledRows = await db
+      .query(
+        `SELECT id, employee_id, COALESCE(total_payroll_deduction, amount + fee) as deduction
+         FROM withdrawal_requests
+         WHERE (period_month = ? OR (pay_period_start <= ?::date AND pay_period_end >= ?::date))
+           AND status IN ('transferred', 'DISBURSED')
+         FOR UPDATE`
+      )
+      .all<{
+        id: number | string;
+        employee_id: number | string;
+        deduction: number | string;
+      }>(periodMonth, periodMidDate, periodMidDate);
 
-  let journalEntryId: string | null = null;
-  const totalAmount = recap.totalDeduction;
+    if (unsettledRows.length === 0) {
+      const settledCheck = await db
+        .query(
+          `SELECT COUNT(*) as count
+           FROM withdrawal_requests
+           WHERE (period_month = ? OR (pay_period_start <= ?::date AND pay_period_end >= ?::date))
+             AND status IN ('settled', 'PAID_SETTLED')`
+        )
+        .get<{ count: number | string }>(periodMonth, periodMidDate, periodMidDate);
 
-  if (bankAccountId && payrollReceivableAcc?.id && totalAmount > 0) {
-    journalEntryId = crypto.randomUUID();
-    const effectiveDate = transactionDate || getLocalTodayYmd();
+      if (Number(settledCheck?.count || 0) > 0) {
+        throw new ServiceError(
+          `Payroll EWA untuk periode ${periodMonth} sudah dilunasi seluruhnya`,
+          409
+        );
+      }
 
-    // Auto-journal is recorded by System (created_by: NULL) consistent with other auto-journals
-    await db.query(
-      `INSERT INTO journal_entries (id, transaction_date, description, reference_type, reference_id, created_by, created_at)
-       VALUES (?, ?, ?, 'ewa_payroll_settlement', ?, NULL, NOW())`
-    ).run(
-      journalEntryId,
-      effectiveDate,
-      `Pelunasan Payroll Potong Gaji EWA Periode ${periodMonth} (${recap.totalEmployees} Karyawan)`,
-      periodMonth
+      throw new ServiceError(`Tidak ada potongan EWA untuk periode ${periodMonth}`, 400);
+    }
+
+    const totalAmount = unsettledRows.reduce((sum, row) => sum + Number(row.deduction || 0), 0);
+    const settledEmployeeCount = new Set(unsettledRows.map((row) => String(row.employee_id))).size;
+    const unsettledIds = unsettledRows.map((row) => row.id);
+
+    // Find target cash/bank account for receiving payroll payment from parent company
+    let bankAccountId = targetAccountId;
+    if (!bankAccountId) {
+      const bankAcc = await db.query("SELECT id FROM accounts WHERE code = '11102' LIMIT 1").get<{ id: string }>();
+      bankAccountId = bankAcc?.id;
+    }
+    const payrollReceivableAcc = await db
+      .query("SELECT id FROM accounts WHERE code = '11301' LIMIT 1")
+      .get<{ id: string }>();
+
+    if (bankAccountId && payrollReceivableAcc?.id && totalAmount > 0) {
+      const journalEntryId = crypto.randomUUID();
+      const effectiveDate = transactionDate || getLocalTodayYmd();
+
+      // Auto-journal is recorded by System (created_by: NULL) consistent with other auto-journals
+      await db.query(
+        `INSERT INTO journal_entries (id, transaction_date, description, reference_type, reference_id, created_by, created_at)
+         VALUES (?, ?, ?, 'ewa_payroll_settlement', ?, NULL, NOW())`
+      ).run(
+        journalEntryId,
+        effectiveDate,
+        `Pelunasan Payroll Potong Gaji EWA Periode ${periodMonth} (${settledEmployeeCount} Karyawan)`,
+        periodMonth
+      );
+
+      // Dr. Kas / Bank (penerimaan uang pelunasan dari holding company)
+      await db.query(
+        `INSERT INTO journal_lines (id, journal_entry_id, account_id, debit, credit, description)
+         VALUES (?, ?, ?, ?, 0, ?)`
+      ).run(
+        crypto.randomUUID(),
+        journalEntryId,
+        bankAccountId,
+        totalAmount,
+        `Penerimaan Pelunasan Payroll EWA Periode ${periodMonth}`
+      );
+
+      // Cr. Piutang Potong Gaji (Payroll)
+      await db.query(
+        `INSERT INTO journal_lines (id, journal_entry_id, account_id, debit, credit, description)
+         VALUES (?, ?, ?, 0, ?, ?)`
+      ).run(
+        crypto.randomUUID(),
+        journalEntryId,
+        payrollReceivableAcc.id,
+        totalAmount,
+        `Pelunasan Piutang Payroll EWA Periode ${periodMonth}`
+      );
+    }
+
+    // Update only the locked unsettled requests to settled atomically in the same transaction
+    const placeholders = unsettledIds.map(() => "?").join(", ");
+    await db.run(
+      `UPDATE withdrawal_requests
+       SET status = 'settled', settled_at = NOW(), updated_at = NOW()
+       WHERE id IN (${placeholders})
+         AND status IN ('transferred', 'DISBURSED')`,
+      unsettledIds
     );
 
-    // Dr. Kas / Bank (penerimaan uang pelunasan dari holding company)
-    await db.query(
-      `INSERT INTO journal_lines (id, journal_entry_id, account_id, debit, credit, description)
-       VALUES (?, ?, ?, ?, 0, ?)`
-    ).run(
-      crypto.randomUUID(),
-      journalEntryId,
-      bankAccountId,
-      totalAmount,
-      `Penerimaan Pelunasan Payroll EWA Periode ${periodMonth}`
-    );
-
-    // Cr. Piutang Potong Gaji (Payroll)
-    await db.query(
-      `INSERT INTO journal_lines (id, journal_entry_id, account_id, debit, credit, description)
-       VALUES (?, ?, ?, 0, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      journalEntryId,
-      payrollReceivableAcc.id,
-      totalAmount,
-      `Pelunasan Piutang Payroll EWA Periode ${periodMonth}`
-    );
-  }
-
-  // Update all transferred/DISBURSED requests in period to settled
-  await db.query(
-    `UPDATE withdrawal_requests 
-     SET status = 'settled', settled_at = NOW(), updated_at = NOW() 
-     WHERE (period_month = ? OR (pay_period_start <= ?::date AND pay_period_end >= ?::date)) 
-       AND status IN ('transferred', 'DISBURSED')`
-  ).run(periodMonth, periodMonth + "-15", periodMonth + "-15");
-
-  return {
-    settledCount: recap.totalEmployees,
-    totalSettledAmount: totalAmount,
-  };
+    return {
+      settledCount: settledEmployeeCount,
+      totalSettledAmount: totalAmount,
+    };
+  })();
 }
 
 /**
