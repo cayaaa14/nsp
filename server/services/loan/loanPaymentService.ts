@@ -3,6 +3,10 @@ import type { LoanRow, LoanScheduleRow, LoanPaymentRow } from "../../db/entities
 import { resolveCalendarDateIso } from "../../lib/dates";
 import { ServiceError } from "../errors";
 import { recordAutoJournal } from "../accountingService";
+import {
+  claimPayrollSettlement,
+  finalizePayrollSettlement,
+} from "../payrollSettlementGuard";
 import { calculateScheduleRemainingSplit, getPaymentTolerance } from "../../lib/calculations";
 import { resolveLoanTotalAmount } from "./loanHelpers";
 
@@ -666,7 +670,17 @@ export async function settleLoanPayroll(
   const effectiveDate = input.transactionDate || endDate;
 
   return await database.transaction(async () => {
-    // 1. Ambil seluruh jadwal angsuran yang belum Paid pada periode ini
+    // 0. Klaim slot settlement secara atomik (UNIQUE(settlement_type, period_month))
+    // Mencegah race condition dua request payroll paralel untuk periode yang sama.
+    const settlementClaim = await claimPayrollSettlement(database, {
+      settlementType: "loan_installment",
+      periodMonth,
+      transactionDate: effectiveDate,
+      createdBy: _adminId || "System",
+      duplicateErrorMessage: `Seluruh jadwal angsuran pinjaman untuk periode ${periodMonth} sudah lunas dibukukan.`,
+    });
+
+    // 1. Ambil & kunci seluruh jadwal angsuran + pinjaman yang belum Paid pada periode ini
     const pendingSchedules = await database.query(`
       SELECT 
         ls.id as schedule_id,
@@ -684,6 +698,7 @@ export async function settleLoanPayroll(
         AND ls.status != 'Paid'
         AND l.deletedat IS NULL
       ORDER BY ls.duedate ASC, ls.installmentno ASC
+      FOR UPDATE OF ls, l
     `).all<{
       schedule_id: string;
       loan_id: string;
@@ -823,6 +838,14 @@ export async function settleLoanPayroll(
         lines,
       });
     }
+
+    // 7. Finalisasi metadata settlement di payroll_settlements
+    await finalizePayrollSettlement(database, {
+      id: settlementClaim.id,
+      totalAmount: totalSettledAmount,
+      settledCount: pendingSchedules.length,
+      journalEntryId,
+    });
 
     return {
       periodMonth,
